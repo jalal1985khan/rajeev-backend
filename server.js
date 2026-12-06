@@ -1,0 +1,572 @@
+const http = require('node:http');
+const { createHash, randomBytes, randomUUID } = require('node:crypto');
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const { Pool } = require('pg');
+const game = require('../lib/game');
+const { analyzeRounds } = require('./analytics');
+const { withMonitorStore, hasBackendCapture, captureCheckpoint } = require('./monitor-store');
+const { createMonitor } = require('../server');
+
+const hash = token => createHash('sha256').update(token).digest('hex');
+const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const validRound = row => row && game.isPlayer(row.n) &&
+  Number.isSafeInteger(row.t) && row.t >= 0 && row.t <= 8640000000000000;
+const limitFields = ['budget', 'lossLimit', 'profitTarget', 'timeLimitMin'];
+const breaksHistory = row => row.gap || (row.round && row.quote?.round && row.round !== row.quote.round);
+
+function roundPredictions(item) {
+  if (breaksHistory(item.payload)) return null;
+  const history = [];
+  let sequence = BigInt(item.sequence) - 1n;
+  for (const previous of item.previous) {
+    if (BigInt(previous.sequence) !== sequence || breaksHistory(previous.payload) || !validRound(previous.payload)) break;
+    history.push(previous.payload.n);
+    sequence--;
+  }
+  if (!history.length) return null;
+  history.reverse();
+  const { method } = game.autoChoose(history);
+  return {
+    auto: game.SYSTEMS[method](history), autoMethod: method.replace('Always ', ''),
+    hot: game.SYSTEMS['Hottest in last 20'](history),
+    rep: game.SYSTEMS['Repeat last winner'](history),
+    pat: game.SYSTEMS['Pattern: after the last 2 results'](history),
+  };
+}
+const readLimitsSql = `COALESCE(
+  (SELECT payload FROM monitor_session_limits WHERE account_id = $1),
+  (SELECT payload FROM monitor_import_documents
+   WHERE account_id = $1 AND name = 'settings.json' ORDER BY device_id LIMIT 1)
+)`;
+const expireSessionSql = `UPDATE monitor_sessions SET ended_at=now(), end_reason='time'
+  WHERE account_id=$1 AND ended_at IS NULL AND (limits->>'timeLimitMin')::numeric > 0
+    AND extract(epoch FROM now() - started_at) / 60 >= (limits->>'timeLimitMin')::numeric`;
+const readPreferencesSql = `SELECT COALESCE(
+    (SELECT payload FROM monitor_import_documents
+     WHERE account_id=$1 AND name='settings.json' ORDER BY device_id LIMIT 1),
+    '{}'::jsonb
+  ) || COALESCE((SELECT payload FROM monitor_preferences WHERE account_id=$1), '{}'::jsonb) AS payload`;
+
+function createApi(pool) {
+  return http.createServer(async (req, res) => {
+    const send = (status, data) => res.writeHead(status, {
+      'Content-Type': 'application/json', 'Cache-Control': 'no-store',
+    }).end(JSON.stringify(data));
+
+    try {
+      const url = new URL(req.url, 'http://localhost');
+      if (req.method === 'GET' && url.pathname === '/healthz') {
+        return send(200, { ok: true });
+      }
+      const token = /^Bearer ([0-9a-f]{64})$/.exec(req.headers.authorization || '')?.[1];
+      if (!token) return send(401, { error: 'Account token required.' });
+      const { rows: [account] } = await pool.query(
+        'SELECT id FROM monitor_accounts WHERE token_hash = $1', [hash(token)]
+      );
+      if (!account) return send(401, { error: 'Invalid account token.' });
+      if (req.method === 'GET' && url.pathname === '/v1/odds/exact') {
+        const known = {};
+        for (const [player, card] of url.searchParams) {
+          const value = Number(card);
+          if (!game.PLAYERS.includes(Number(player)) || String(Number(player)) !== player ||
+              !Number.isInteger(value) || value < 6 || value > 13 || Object.hasOwn(known, player)) {
+            return send(400, { error: 'Supply one card value from 6 through 13 per player.' });
+          }
+          known[player] = value;
+        }
+        return send(200, { win: game.exact(known).win });
+      }
+      const observations = url.pathname === '/v1/browser/observation';
+      const captureControl = url.pathname === '/v1/browser/capture';
+      const practiceAction = ['/v1/practice/start', '/v1/practice/stop'].includes(url.pathname);
+      if (observations && req.method === 'GET') {
+        const deviceId = url.searchParams.get('deviceId');
+        if (!uuid.test(deviceId || '')) return send(400, { error: 'A device UUID is required.' });
+        const { rows } = await pool.query(
+          'SELECT observed_at, snapshot FROM monitor_browser_observations WHERE account_id=$1 AND device_id=$2',
+          [account.id, deviceId]
+        );
+        return send(200, { observation: rows[0] || null });
+      }
+      if (req.method === 'GET' && url.pathname === '/v1/rounds.csv') {
+        const { rows } = await pool.query(
+          `SELECT payload FROM monitor_rounds WHERE account_id=$1
+           ORDER BY (payload->>'t')::bigint, device_id, sequence`, [account.id]
+        );
+        const lines = ['time,winner,round_id,gap'];
+        for (const { payload } of rows) {
+          if (!validRound(payload)) continue;
+          const id = typeof payload.round === 'string' && /^[a-z0-9][a-z0-9_-]{0,79}$/i.test(payload.round)
+            ? payload.round : '';
+          lines.push(`${new Date(payload.t).toISOString()},${payload.n},${id},${payload.gap ? 1 : 0}`);
+        }
+        return res.writeHead(200, {
+          'Content-Type': 'text/csv; charset=utf-8', 'Cache-Control': 'no-store',
+          'Content-Disposition': 'attachment; filename="v32-rounds.csv"',
+        }).end(lines.join('\n') + '\n');
+      }
+      if (req.method === 'GET' && url.pathname === '/v1/session/history') {
+        await pool.query(expireSessionSql, [account.id]);
+        const { rows } = await pool.query(
+          `SELECT payload FROM monitor_import_documents
+           WHERE account_id=$1 AND name='sessions.ndjson' ORDER BY device_id LIMIT 1`,
+          [account.id]
+        );
+        const finished = await pool.query(
+          `SELECT id, started_at, ended_at, start_balance, balance, end_reason, limits
+           FROM monitor_sessions WHERE account_id=$1 AND ended_at IS NOT NULL
+           ORDER BY ended_at DESC, id DESC LIMIT 30`, [account.id]
+        );
+        const imported = Array.isArray(rows[0]?.payload) ? rows[0].payload : [];
+        const sessions = finished.rows.map(row => {
+          const startBalance = Number(row.start_balance);
+          const balance = Number(row.balance ?? row.start_balance);
+          return {
+            id: row.id, active: false, startedAt: row.started_at.getTime(), endedAt: row.ended_at.getTime(),
+            startBalance, balance, net: balance - startBalance, settings: row.limits,
+            reason: row.end_reason ? `limit: ${row.end_reason}` : 'ended',
+          };
+        });
+        return send(200, { sessions: [...sessions, ...imported]
+          .sort((a, b) => (b.endedAt || 0) - (a.endedAt || 0)).slice(0, 30) });
+      }
+      const sessionLimits = url.pathname === '/v1/settings/session-limits';
+      const preferences = url.pathname === '/v1/settings';
+      if (preferences && req.method === 'GET') {
+        const { rows: [saved] } = await pool.query(readPreferencesSql, [account.id]);
+        const { rows: [limits] } = await pool.query(`SELECT ${readLimitsSql} AS payload`, [account.id]);
+        const settings = { ...saved.payload };
+        for (const key of limitFields) if (limits.payload && Object.hasOwn(limits.payload, key)) settings[key] = limits.payload[key];
+        return send(200, { settings });
+      }
+      const sessionAction = new Map([
+        ['/v1/session', 'current'], ['/v1/session/start', 'start'], ['/v1/session/end', 'end'],
+        ['/v1/session/balance', 'balance'],
+      ]).get(url.pathname);
+      if (sessionAction === 'current' && req.method === 'GET') {
+        await pool.query(expireSessionSql, [account.id]);
+        const { rows } = await pool.query(
+          `SELECT id, started_at, start_balance, limits, COALESCE(balance,start_balance) AS balance, balance_sequence
+           FROM monitor_sessions WHERE account_id=$1 AND ended_at IS NULL`,
+          [account.id]
+        );
+        return send(200, { session: rows[0] || null });
+      }
+      if (sessionAction && (sessionAction === 'current' || req.method !== 'POST')) {
+        return send(405, { error: 'Unsupported session operation.' });
+      }
+      if (sessionLimits && req.method === 'GET') {
+        const { rows } = await pool.query(
+          `SELECT ${readLimitsSql} AS payload`, [account.id]
+        );
+        const payload = rows[0]?.payload;
+        return send(200, { limits: payload
+          ? Object.fromEntries(limitFields.map(key => [key, payload[key] ?? 0])) : null });
+      }
+      const analytics = url.pathname === '/v1/history/analytics';
+      if (req.method === 'GET' && (analytics || url.pathname === '/v1/history/strategy-review')) {
+        const deviceId = url.searchParams.get('deviceId');
+        if (deviceId !== null && !uuid.test(deviceId)) return send(400, { error: 'Invalid device UUID.' });
+        const { rows } = await pool.query(
+          `SELECT payload FROM monitor_rounds WHERE account_id = $1
+           AND ($2::uuid IS NULL OR device_id = $2)
+           ORDER BY (payload->>'t')::bigint DESC, device_id DESC, sequence DESC LIMIT 1000`,
+          [account.id, deviceId]
+        );
+        const { rows: settings } = await pool.query(readPreferencesSql, [account.id]);
+        const fee = settings[0]?.payload?.historyCommissionPct;
+        const commission = Number.isFinite(fee) && fee >= 0 && fee <= 100 ? fee : null;
+        let back = null;
+        if (deviceId) {
+          const { rows: [observation] } = await pool.query(
+            `SELECT snapshot FROM monitor_browser_observations WHERE account_id=$1 AND device_id=$2
+             AND observed_at BETWEEN $3 AND $4`, [account.id, deviceId, Date.now() - 3000, Date.now()]
+          );
+          const snapshot = observation?.snapshot;
+          if (snapshot?.round && snapshot.results?.length >= 5 && !snapshot.disconnected &&
+              !snapshot.marketClosed && snapshot.timer > 5 && snapshot.timer <= 30) back = snapshot.odds?.back ?? null;
+        }
+        if (analytics) {
+          const recent = rows.map(row => row.payload).filter(validRound);
+          const win = game.exact().win;
+          return send(200, { ...analyzeRounds(recent.map(row => row.n).reverse(), win, back, recent, true), win, back });
+        }
+        const review = game.reviewQuotedRounds(rows.reverse().map(row => row.payload), back, commission, game.exact().win);
+        return send(200, { ...review, currentPaper: review.next });
+      }
+      if (!practiceAction && !captureControl && !observations && !sessionAction && !sessionLimits && !preferences && url.pathname !== '/v1/rounds') return send(404, { error: 'Not found.' });
+      if ((practiceAction || captureControl) && req.method !== 'POST') return send(405, { error: 'Use POST.' });
+      if (req.method === 'GET') {
+        const offset = Number(url.searchParams.get('offset') ?? 0);
+        const limit = Number(url.searchParams.get('limit') ?? 200);
+        const from = url.searchParams.has('fromMs') ? Number(url.searchParams.get('fromMs')) : null;
+        const to = url.searchParams.has('toMs') ? Number(url.searchParams.get('toMs')) : null;
+        const predictions = url.searchParams.get('includePredictions') === '1';
+        if (!Number.isSafeInteger(offset) || offset < 0 ||
+            !Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
+          return send(400, { error: 'Invalid pagination.' });
+        }
+        if ([from, to].some(value => value !== null && !Number.isSafeInteger(value)) ||
+            (from !== null && to !== null && from > to)) {
+          return send(400, { error: 'Invalid date range.' });
+        }
+        const { rows: [result] } = await pool.query(
+          `WITH matching AS (
+             SELECT device_id, sequence, payload, (payload->>'t')::bigint AS captured_at
+             FROM monitor_rounds WHERE account_id = $1
+               AND ($4::bigint IS NULL OR (payload->>'t')::bigint >= $4)
+               AND ($5::bigint IS NULL OR (payload->>'t')::bigint <= $5)
+           ), page AS (
+             SELECT * FROM matching ORDER BY captured_at DESC, device_id DESC, sequence DESC LIMIT $2 OFFSET $3
+           )
+           SELECT (SELECT count(*) FROM matching) AS total,
+             COALESCE(jsonb_agg(jsonb_build_object(
+               'device_id', page.device_id, 'sequence', page.sequence::text, 'payload', page.payload,
+               'previous', COALESCE(history.previous, '[]'::jsonb)
+             ) ORDER BY captured_at DESC, page.device_id DESC, page.sequence DESC), '[]'::jsonb) AS items
+           FROM page LEFT JOIN LATERAL (
+             SELECT jsonb_agg(jsonb_build_object('sequence', prior.sequence::text, 'payload', prior.payload)
+               ORDER BY prior.sequence DESC) AS previous
+             FROM (
+               SELECT sequence, payload FROM monitor_rounds
+               WHERE $6::boolean AND account_id=$1 AND device_id=page.device_id AND sequence<page.sequence
+               ORDER BY sequence DESC LIMIT 200
+             ) prior
+           ) history ON true`,
+          [account.id, limit, offset, from, to, predictions]
+        );
+        const items = result.items.map(({ previous, ...item }) => predictions
+          ? { ...item, preds: roundPredictions({ ...item, previous }) } : item);
+        return send(200, { items, total: Number(result.total), offset, limit });
+      }
+      if (req.method !== 'POST') return send(405, { error: 'Use GET or POST.' });
+      let size = 0;
+      const chunks = [];
+      for await (const chunk of req) {
+        size += chunk.length;
+        if (size > 256 * 1024) {
+          send(413, { error: 'Round batch too large.' });
+          return;
+        }
+        chunks.push(chunk);
+      }
+      let batch;
+      try { batch = JSON.parse(Buffer.concat(chunks)); }
+      catch { return send(400, { error: 'Invalid JSON.' }); }
+      if (practiceAction) {
+        const deviceId = batch?.deviceId;
+        if (typeof deviceId !== 'string' || !uuid.test(deviceId)) return send(400, { error: 'A device UUID is required.' });
+        const result = await withMonitorStore(pool, account.id, deviceId, store => {
+          let practice = store.loadPractice();
+          if (url.pathname.endsWith('/start')) {
+            const checked = game.checkPractice(batch);
+            if (!checked.ok) return checked;
+            if (Object.values(checked.practice).some(v => typeof v === 'number' && !Number.isFinite(v))) {
+              return { error: 'Practice amounts must be finite.' };
+            }
+            if (!store.loadTableOdds()?.back) return { error: 'Wait until the backend has read the table odds.' };
+            practice = game.newPractice(checked.practice, store.loadRounds().map(row => row.n));
+          } else if (practice?.active) {
+            practice = { ...practice, active: false, stopped: 'you', stoppedAt: Date.now() };
+          }
+          store.savePractice(practice);
+          return { practice };
+        });
+        return send(result.error ? 400 : 200, result);
+      }
+      if (captureControl) {
+        const { deviceId, captureId, action } = batch || {};
+        if (typeof deviceId !== 'string' || !uuid.test(deviceId) ||
+            typeof captureId !== 'string' || !uuid.test(captureId) || !['start', 'stop'].includes(action)) {
+          return send(400, { error: 'Invalid capture request.' });
+        }
+        let gameUrl;
+        if (action === 'start') {
+          try { gameUrl = new URL(batch.url); } catch {}
+          if (!gameUrl || !['http:', 'https:'].includes(gameUrl.protocol) ||
+              gameUrl.username || gameUrl.password || gameUrl.href.length > 2048) {
+            return send(400, { error: 'Enter a valid game address.' });
+          }
+        }
+        const capture = await withMonitorStore(pool, account.id, deviceId, async (store, tx) => {
+          const current = tx.readDocument('capture-control.json');
+          if (action === 'stop' && current?.captureId !== captureId) return null;
+          if (action === 'start' && current?.captureId === captureId) return current;
+          const state = { captureId, active: action === 'start' };
+          tx.writeDocument('capture-control.json', state);
+          tx.writeDocument(captureCheckpoint, null);
+          const practice = store.loadPractice();
+          if (practice?.active && (practice.marketRound || practice.nextOdds)) {
+            store.savePractice({ ...practice, marketRound: null, nextOdds: null });
+          }
+          await tx.db.query('DELETE FROM monitor_browser_observations WHERE account_id=$1 AND device_id=$2', [account.id, deviceId]);
+          if (gameUrl) store.saveUrl(gameUrl.href);
+          return state;
+        });
+        return capture ? send(200, { capture }) : send(409, { error: 'Capture has already changed.' });
+      }
+      if (observations) {
+        const { deviceId, observedAt, snapshot } = batch || {};
+        if (typeof deviceId !== 'string' || !uuid.test(deviceId) || !Number.isSafeInteger(observedAt) ||
+            observedAt < 0 || observedAt > Date.now() + 60000 || !snapshot || typeof snapshot !== 'object' ||
+            (snapshot.results != null && (!Array.isArray(snapshot.results) || snapshot.results.length > 200 ||
+              !snapshot.results.every(game.isPlayer)))) {
+          return send(400, { error: 'Invalid browser observation.' });
+        }
+        const clean = {
+          results: snapshot.results ?? null,
+          round: typeof snapshot.round === 'string' && /^[a-z0-9_-]{5,40}$/i.test(snapshot.round) ? snapshot.round : null,
+          balance: Number.isFinite(snapshot.balance) && snapshot.balance >= 0 ? snapshot.balance : null,
+          timer: Number.isFinite(snapshot.timer) && snapshot.timer >= 0 && snapshot.timer <= 30 ? snapshot.timer : null,
+          marketClosed: snapshot.marketClosed === true,
+          disconnected: snapshot.disconnected === true,
+        };
+        const odds = {};
+        for (const kind of ['back', 'lay', 'odd', 'even']) {
+          const table = snapshot.odds?.[kind];
+          if (game.PLAYERS.every(player => Number.isFinite(table?.[player]) && table[player] > 1 && table[player] < 1000)) {
+            odds[kind] = Object.fromEntries(game.PLAYERS.map(player => [player, table[player]]));
+          }
+        }
+        const saveObservation = db => db.query(
+          `INSERT INTO monitor_browser_observations (account_id, device_id, observed_at, snapshot)
+           VALUES ($1,$2,$3,$4::jsonb) ON CONFLICT (account_id,device_id) DO UPDATE
+           SET observed_at=EXCLUDED.observed_at, snapshot=EXCLUDED.snapshot
+           WHERE monitor_browser_observations.observed_at < EXCLUDED.observed_at`,
+          [account.id, deviceId, observedAt, JSON.stringify({ ...clean, odds })]
+        );
+        if (batch.attributeRounds === true) {
+          const result = await withMonitorStore(pool, account.id, deviceId, async (store, tx) => {
+            const control = tx.readDocument('capture-control.json');
+            if (control && (!control.active || batch.captureId !== control.captureId)) return { accepted: false };
+            const saved = await saveObservation(tx.db);
+            if (!saved.rowCount) return { accepted: false };
+            const savedState = tx.readDocument(captureCheckpoint);
+            const { rows: [preferences] } = await tx.db.query(readPreferencesSql, [account.id]);
+            const monitor = createMonitor({
+              store: {
+                ...store, loadSession: () => null,
+                loadSettings: () => ({ ...preferences.payload, autoClick: false }),
+                loadBetTracking: () => ({ pending: [], submitting: false }),
+              },
+              observationState: savedState, embedded: { close() {} },
+            });
+            try {
+              monitor.onSnapshot({ ...clean, odds }, observedAt);
+              const checkpoint = monitor.observationState();
+              checkpoint.capture.startedAt ??= observedAt;
+              tx.writeDocument(captureCheckpoint, checkpoint);
+              const { capture, total, values, gaps, recent, tableOdds, paperRevision, practice, liveValues: capturedValues } = monitor.state();
+              const liveValues = capture.startedAt === observedAt
+                ? recent.filter(round => round.t >= observedAt).map(round => round.n).reverse()
+                : capturedValues;
+              const command = clean.disconnected && preferences.payload.autoReconnect !== false
+                ? 'reconnect' : null;
+              return { accepted: true, command, state: { capture, total, values, gaps, recent, tableOdds, paperRevision, practice, liveValues } };
+            } finally {
+              await monitor.close({ preserveObservation: true });
+            }
+          });
+          return send(200, result);
+        }
+        const db = await pool.connect();
+        try {
+          await db.query('BEGIN');
+          await db.query('SELECT id FROM monitor_accounts WHERE id=$1 FOR UPDATE', [account.id]);
+          if (await hasBackendCapture(db, account.id, deviceId)) {
+            await db.query('ROLLBACK');
+            return send(409, { error: 'This device uses backend round attribution.' });
+          }
+          const result = await saveObservation(db);
+          await db.query('COMMIT');
+          return send(200, { accepted: Boolean(result.rowCount) });
+        } catch (error) {
+          await db.query('ROLLBACK');
+          throw error;
+        } finally {
+          db.release();
+        }
+      }
+      if (sessionAction) {
+        if (typeof batch?.id !== 'string' || !uuid.test(batch.id)) {
+          return send(400, { error: 'A session UUID is required.' });
+        }
+        if (sessionAction === 'balance') {
+          const { balance, sequence } = batch;
+          if (!Number.isFinite(balance) || balance < 0 || !Number.isSafeInteger(sequence) || sequence < 0) {
+            return send(400, { error: 'Provide a valid balance and observation sequence.' });
+          }
+          const db = await pool.connect();
+          try {
+            await db.query('BEGIN');
+            const { rows: [session] } = await db.query(
+              'SELECT * FROM monitor_sessions WHERE account_id=$1 AND id=$2 FOR UPDATE',
+              [account.id, batch.id]
+            );
+            if (!session) {
+              await db.query('ROLLBACK');
+              return send(404, { error: 'Session not found.' });
+            }
+            if (sequence === Number(session.balance_sequence) && balance !== Number(session.balance)) {
+              await db.query('ROLLBACK');
+              return send(409, { error: 'Observation sequence already has a different balance.' });
+            }
+            let current = session;
+            if (!session.ended_at && sequence > Number(session.balance_sequence)) {
+              const status = game.sessionStatus(session.limits, {
+                active: true, balance, startBalance: Number(session.start_balance),
+                startedAt: session.started_at.getTime(),
+              });
+              const { rows } = await db.query(
+                `UPDATE monitor_sessions SET balance=$3, balance_sequence=$4, end_reason=$5,
+                   ended_at=CASE WHEN $5::text IS NULL THEN NULL ELSE now() END
+                 WHERE account_id=$1 AND id=$2 RETURNING *`,
+                [account.id, batch.id, balance, sequence, status.reached]
+              );
+              current = rows[0];
+            }
+            await db.query('COMMIT');
+            const { account_id, ...result } = current;
+            return send(200, { session: result });
+          } catch (error) {
+            await db.query('ROLLBACK');
+            throw error;
+          } finally {
+            db.release();
+          }
+        }
+        if (sessionAction === 'end') {
+          const { rows } = await pool.query(
+            `UPDATE monitor_sessions SET ended_at=COALESCE(ended_at, now())
+             WHERE account_id=$1 AND id=$2 RETURNING id, ended_at`,
+            [account.id, batch.id]
+          );
+          return rows[0] ? send(200, { session: rows[0] }) : send(404, { error: 'Session not found.' });
+        }
+        const balance = batch.startBalance;
+        if (!Number.isFinite(balance) || balance < 0) {
+          return send(400, { error: 'Enter a valid starting balance.' });
+        }
+        const { rows: [saved] } = await pool.query(`SELECT ${readLimitsSql} AS payload`, [account.id]);
+        const checked = game.checkSettings(saved?.payload || {});
+        if (!checked.ok) return send(409, { error: 'Save valid session limits first.' });
+        const limits = Object.fromEntries(limitFields.map(key => [key, checked.settings[key]]));
+        await pool.query(expireSessionSql, [account.id]);
+        const { rows } = await pool.query(
+          `INSERT INTO monitor_sessions (account_id, id, start_balance, limits)
+           VALUES ($1,$2,$3,$4::jsonb) ON CONFLICT DO NOTHING
+           RETURNING id, started_at, start_balance, limits`,
+          [account.id, batch.id, balance, JSON.stringify(limits)]
+        );
+        if (rows[0]) return send(201, { session: rows[0] });
+        const existing = await pool.query(
+          `SELECT id, started_at, start_balance, limits FROM monitor_sessions
+           WHERE account_id=$1 AND id=$2 AND ended_at IS NULL AND start_balance=$3`,
+          [account.id, batch.id, balance]
+        );
+        return existing.rows[0] ? send(200, { session: existing.rows[0] })
+          : send(409, { error: 'An active session or reused session ID prevents starting.' });
+      }
+      if (sessionLimits || preferences) {
+        if (!batch || !limitFields.every(key => typeof batch[key] === 'number')) {
+          return send(400, { error: 'Provide numeric budget, loss limit, profit target, and time limit.' });
+        }
+        const checked = game.checkSettings(batch);
+        if (!checked.ok) return send(400, { error: checked.error });
+        const limits = Object.fromEntries(limitFields.map(key => [key, checked.settings[key]]));
+        if (preferences) {
+          const settings = { ...checked.settings };
+          for (const key of limitFields) delete settings[key];
+          await pool.query(
+            `WITH updated AS (
+               INSERT INTO monitor_preferences (account_id, payload) VALUES ($1, $2::jsonb)
+               ON CONFLICT (account_id) DO UPDATE SET payload=monitor_preferences.payload || EXCLUDED.payload
+             )
+             INSERT INTO monitor_session_limits (account_id, payload) VALUES ($1,$3::jsonb)
+             ON CONFLICT (account_id) DO UPDATE SET payload=EXCLUDED.payload`,
+            [account.id, JSON.stringify(settings), JSON.stringify(limits)]
+          );
+          return send(200, { settings: { ...settings, ...limits } });
+        }
+        await pool.query(
+          `INSERT INTO monitor_session_limits (account_id, payload) VALUES ($1, $2::jsonb)
+           ON CONFLICT (account_id) DO UPDATE SET payload = EXCLUDED.payload`,
+          [account.id, JSON.stringify(limits)]
+        );
+        return send(200, { limits });
+      }
+      const { deviceId, offset, items } = batch || {};
+      if (typeof deviceId !== 'string' || !uuid.test(deviceId) ||
+          !Number.isSafeInteger(offset) || offset < 0 || !Array.isArray(items) ||
+          !items.length || items.length > 200 || !Number.isSafeInteger(offset + items.length) ||
+          !items.every(validRound)) return send(400, { error: 'Invalid round batch.' });
+      const db = await pool.connect();
+      try {
+        await db.query('BEGIN');
+        await db.query('SELECT id FROM monitor_accounts WHERE id=$1 FOR UPDATE', [account.id]);
+        if (await hasBackendCapture(db, account.id, deviceId)) {
+          await db.query('ROLLBACK');
+          return send(409, { error: 'This device uses backend round attribution.' });
+        }
+        const parameters = [account.id, deviceId, offset, JSON.stringify(items)];
+        const result = await db.query(
+          `INSERT INTO monitor_rounds (account_id, device_id, sequence, payload)
+           SELECT $1, $2, $3::bigint + ordinal - 1, item
+           FROM jsonb_array_elements($4::jsonb) WITH ORDINALITY AS batch(item, ordinal)
+           ON CONFLICT (account_id, device_id, sequence) DO NOTHING`, parameters
+        );
+        const { rows } = await db.query(
+          `SELECT stored.sequence
+           FROM jsonb_array_elements($4::jsonb) WITH ORDINALITY AS batch(item, ordinal)
+           JOIN monitor_rounds stored ON stored.account_id=$1 AND stored.device_id=$2
+             AND stored.sequence=$3::bigint + ordinal - 1
+           WHERE stored.payload IS DISTINCT FROM batch.item LIMIT 1`, parameters
+        );
+        if (rows.length) {
+          await db.query('ROLLBACK');
+          return send(409, { error: 'Stored round differs from uploaded data.', sequence: rows[0].sequence });
+        }
+        await db.query('COMMIT');
+        return send(200, { next: offset + items.length, inserted: result.rowCount });
+      } catch (error) {
+        await db.query('ROLLBACK');
+        throw error;
+      } finally {
+        db.release();
+      }
+    } catch (error) {
+      console.error('Backend request failed', error.code || error.name);
+      if (!res.headersSent) send(500, { error: 'Backend request failed.' });
+    }
+  });
+}
+
+async function main() {
+  if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required.');
+  const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+  const command = process.argv[2];
+  if (command === 'migrate' || command === 'create-account') {
+    try {
+      if (command === 'migrate') {
+        await pool.query(readFileSync(join(__dirname, 'schema.sql'), 'utf8'));
+      } else {
+        const id = randomUUID();
+        const token = randomBytes(32).toString('hex');
+        await pool.query('INSERT INTO monitor_accounts VALUES ($1, $2)', [id, hash(token)]);
+        console.log(JSON.stringify({ id, token }));
+      }
+    } finally {
+      await pool.end();
+    }
+    return;
+  }
+  await pool.query('SELECT id FROM monitor_accounts LIMIT 0');
+  createApi(pool).listen(Number(process.env.PORT || 4331), process.env.BIND_HOST || '127.0.0.1');
+}
+
+module.exports = { createApi };
+if (require.main === module) main().catch(error => {
+  console.error(error.message);
+  process.exit(1);
+});
