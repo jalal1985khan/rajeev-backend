@@ -1,8 +1,12 @@
 'use strict';
 
 // Offline only. Input is a chronological NDJSON export from a single capture source.
-const players = [8,9,10,11];
-const counts = () => Object.fromEntries(players.map(n => [n,0]));
+const {rolling}=require('./statistics');
+const {transitions:matrix}=require('./transitions');
+const {randomness}=require('./randomness');
+const {backtest}=require('../simulation/backtest');
+const {simulate}=require('../simulation/monte-carlo');
+const {PLAYERS:players}=require('./probability');
 function historyReport(rows, commissionPct) {
   if (!Number.isFinite(commissionPct) || commissionPct < 0 || commissionPct >= 100)
     throw new Error('Supply a commission percentage in [0,100).');
@@ -16,12 +20,8 @@ function historyReport(rows, commissionPct) {
     if (id && seen.has(id)) duplicates.add(id);
     seen.add(id);
   }
-  const windows = [10,25,50,100,500,1000].map(size => {
-    const sample = rows.slice(-size), wins = counts();
-    for (const row of sample) wins[row.n]++;
-    return {size, observed:sample.length, wins};
-  });
-  const transitions = Object.fromEntries(players.map(n => [n,counts()]));
+  const windows=rolling(rows), conditional=matrix(rows);
+  const transitions=Object.fromEntries(Object.entries(conditional).map(([p,r])=>[p,r.counts]));
   const agents = Object.fromEntries(['P10','P11','previous'].map(name =>
     [name,{wins:0,netUnits:0,peak:0,maxDrawdown:0}]));
   const exclusions = {noPrior:rows.length ? 1 : 0, gap:0, tiedTime:0, missingQuote:0,
@@ -31,7 +31,7 @@ function historyReport(rows, commissionPct) {
     const row = rows[i], prior = rows[i-1], q = row.quote;
     if (row.gap) { exclusions.gap++; continue; }
     if (prior.t === row.t) { exclusions.tiedTime++; continue; }
-    transitions[prior.n][row.n]++;
+
     if (typeof q?.round !== 'string' || !q.round) { exclusions.missingQuote++; continue; }
     if (duplicates.has(q.round)) { exclusions.duplicateQuote++; continue; }
     if (row.round && row.round !== q.round) { exclusions.roundMismatch++; continue; }
@@ -57,7 +57,10 @@ function historyReport(rows, commissionPct) {
     agent.roi = eligible ? agent.netUnits/eligible : null;
     delete agent.peak;
   }
-  return {rounds:rows.length, windows, transitions, paper:{commissionPct,eligible,excluded:rows.length-eligible,exclusions,agents}};
+  return {rounds:rows.length, windows, transitions, conditional, tests:randomness(rows),
+    combinations:Object.fromEntries(players.map(target=>[target,
+      require('../simulation/positions').comparePositions(rows,target,100,commissionPct)])),
+    simulation:simulate(), evaluation:backtest(rows,commissionPct), paper:{commissionPct,eligible,excluded:rows.length-eligible,exclusions,agents}};
 }
 function reportsBySource(rows, commissionPct) {
   const groups = new Map();

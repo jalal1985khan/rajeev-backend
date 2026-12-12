@@ -3,6 +3,7 @@ const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const game = require('../lib/game');
+const visual=require('./diagnostics/visual');
 const { createDecisionLog } = require('./diagnostics/decision-log');
 const { decidePlay, sessionStop } = require('./rules');
 const { analyzeRounds } = require('./analytics');
@@ -113,6 +114,11 @@ async function recordReview(pool, accountId, review) {
       return { conflict: true, backendHold };
     }
     const saved = { ...review, at: Date.now() };
+    if(review.claim) {
+      await db.query(`UPDATE monitor_play_claims SET instruction=instruction||jsonb_build_object('review',$4::jsonb)
+        WHERE account_id=$1 AND round_id=$2 AND observed_at=$3 AND NOT (instruction ? 'review')`,
+        [accountId,review.claim.round,review.claim.observedAt,JSON.stringify({at:saved.at,outcome:saved.outcome})]);
+    }
     const patch = review.backendHold ? { receiptReview: saved } : { desktopReview: saved };
     await db.query(`INSERT INTO monitor_preferences(account_id,payload) VALUES ($1,$2::jsonb)
       ON CONFLICT (account_id) DO UPDATE SET payload=monitor_preferences.payload || EXCLUDED.payload`,
@@ -164,7 +170,9 @@ async function readDecisionState(pool, accountId, deviceId) {
     const { rows: [observation] } = await db.query(
       `SELECT observed_at, snapshot,
          (SELECT payload->'capture'->'resultGapPending' FROM monitor_runtime_documents
-          WHERE account_id=o.account_id AND device_id=o.device_id AND name='capture-state.json') AS result_gap
+          WHERE account_id=o.account_id AND device_id=o.device_id AND name='capture-state.json') AS result_gap,
+         (SELECT payload FROM monitor_runtime_documents
+          WHERE account_id=o.account_id AND device_id=o.device_id AND name='visual-results.json') AS visual
        FROM monitor_browser_observations o
        WHERE account_id=$1 AND ($2::uuid IS NULL OR device_id=$2)
        ORDER BY observed_at DESC LIMIT 1`, [accountId, deviceId]
@@ -295,7 +303,7 @@ function createApi(pool, { decisionLog = createDecisionLog() } = {}) {
         return send(200, { settings });
       }
       const sessionAction = new Map([
-        ['/v1/session', 'current'], ['/v1/session/start', 'start'], ['/v1/session/end', 'end'],
+        ['/v1/session', 'current'], ['/v1/session/start', 'start'], ['/v1/session/start-positions','start'], ['/v1/session/end', 'end'],
         ['/v1/session/balance', 'balance'],
       ]).get(url.pathname);
       if (sessionAction === 'current' && req.method === 'GET') {
@@ -317,6 +325,21 @@ function createApi(pool, { decisionLog = createDecisionLog() } = {}) {
         const payload = rows[0]?.payload;
         return send(200, { limits: payload
           ? Object.fromEntries(limitFields.map(key => [key, payload[key] ?? 0])) : null });
+      }
+      if (url.pathname === '/v1/history/research' && req.method === 'GET') {
+        const deviceId = url.searchParams.get('deviceId');
+        if (!deviceId || !uuid.test(deviceId)) return send(400,{error:'Specify a device UUID.'});
+        const {rows} = await pool.query(
+          'SELECT payload FROM monitor_rounds WHERE account_id=$1 AND device_id=$2 ORDER BY sequence DESC LIMIT 1000',
+          [account.id,deviceId]);
+        const {rows:[pref]} = await pool.query(readPreferencesSql,[account.id]);
+        const fee = pref.payload.historyCommissionPct ?? 0;
+        if (!Number.isFinite(fee) || fee<0 || fee>=100) return send(400,{error:'Invalid commission.'});
+        const data = rows.reverse().map(r=>r.payload);
+        if (data.some((r,i)=>!validRound(r) || (i && r.t<data[i-1].t)))
+          return send(409,{error:'Inconsistent device history.'});
+        const report = await require('./intelligence/research').research(data,fee);
+        return report ? send(200,{paperOnly:true,report}) : send(503,{error:'Research busy. Retry later.'});
       }
       const analytics = url.pathname === '/v1/history/analytics';
       if (req.method === 'GET' && (analytics || url.pathname === '/v1/history/strategy-review')) {
@@ -362,9 +385,62 @@ function createApi(pool, { decisionLog = createDecisionLog() } = {}) {
             !(backendHold === null || (typeof backendHold === 'string' && /^[a-f0-9]{64}$/.test(backendHold)))) {
           return send(400, { error: 'Invalid receipt review.' });
         }
-        const review = await recordReview(pool, account.id, { id, outcome, backendHold });
+        const claim=body.claim;
+        if (claim!==undefined && (backendHold || typeof claim?.round!=='string' ||
+            !/^[a-z0-9_-]{1,80}$/i.test(claim.round)||!Number.isSafeInteger(claim.observedAt)))
+          return send(400,{error:'Invalid review claim.'});
+        const review = await recordReview(pool, account.id, { id, outcome, backendHold,
+          ...(claim?{claim:{round:claim.round,observedAt:claim.observedAt}}:{}) });
         if (review.conflict) return send(409, { ...review, error: 'Receipt review changed. Check My Bet again.' });
         return send(200, { ok: true, review });
+      }
+      if (url.pathname === '/v1/auto-click/execution') {
+        if (req.method !== 'POST') return send(405,{error:'Use POST.'});
+        let body;
+        try { body=await readJsonBody(req,{requirePlainObject:true}); }
+        catch(error) { return send(error.status||400,{error:error.message}); }
+        if (![body.sessionId,body.deviceId].every(id=>typeof id==='string' && uuid.test(id)))
+          return send(400,{error:'Invalid execution identity.'});
+        const code=await require('./diagnostics/lifecycle').recordExecution(pool,account.id,body);
+        return send(code,code===200?{ok:true}:{error:'Invalid or conflicting execution report.'});
+      }
+      if (url.pathname === '/v1/browser/verification' && req.method==='POST') {
+        let body;
+        try {body=await readJsonBody(req,{requirePlainObject:true});}
+        catch(error){return send(error.status||400,{error:error.message});}
+        const {deviceId,captureId}=body;
+        if(![deviceId,captureId].every(id=>typeof id==='string' && uuid.test(id)))
+          return send(400,{error:'Invalid capture identity.'});
+        const verified=await withMonitorStore(pool,account.id,deviceId,async(store,tx)=>{
+          const control=tx.readDocument('capture-control.json');
+          if(!control?.active||control.captureId!==captureId) return null;
+          const {rows:[live]}=await tx.db.query(
+            'SELECT snapshot FROM monitor_browser_observations WHERE account_id=$1 AND device_id=$2',
+            [account.id,deviceId]);
+          const now=Date.now();
+          const proof=live && visual.validate(body.proof,live.snapshot,now);
+          if(!proof) return null;
+          const entries=visual.update(tx.readDocument(visual.documentName),proof,store.loadRounds().slice(-100),now);
+          tx.writeDocument(visual.documentName,entries);
+          return entries.find(item=>item.round===proof.round);
+        });
+        return verified?send(200,{verified}):send(409,{error:'Frame does not match the closed market.'});
+      }
+      if (url.pathname === '/v1/browser/verification' && req.method==='GET') {
+        const deviceId=url.searchParams.get('deviceId');
+        if (!deviceId||!uuid.test(deviceId)) return send(400,{error:'Specify a device UUID.'});
+        const {rows:[saved]}=await pool.query(
+          'SELECT payload FROM monitor_runtime_documents WHERE account_id=$1 AND device_id=$2 AND name=$3',
+          [account.id,deviceId,visual.documentName]);
+        const results=(saved?.payload||[]).map(item=>item.status==='waiting'?
+          visual.compare(item,[],Date.now()):item);
+        return send(200,{results});
+      }
+      if (url.pathname === '/v1/auto-click/lifecycle' && req.method==='GET') {
+        const deviceId=url.searchParams.get('deviceId');
+        if(!deviceId||!uuid.test(deviceId)) return send(400,{error:'Specify a device UUID.'});
+        const claims=await require('./diagnostics/lifecycle').lifecycle(pool,account.id,deviceId);
+        return send(200,{claims,...decisionLog.read(account.id,deviceId)});
       }
       if (url.pathname === '/v1/auto-click/diagnostics') {
         if (req.method !== 'GET') return send(405, { error: 'Use GET.' });
@@ -411,13 +487,23 @@ function createApi(pool, { decisionLog = createDecisionLog() } = {}) {
           shouldBet: false, reviewReceipt: true, backendHold: state.backendHold,
           reason: 'An earlier backend wager needs review. Check My Bet.',
         });
+        if (body.execute===true && (session?.limits?.positions || body.receipt?.basket || body.positionProtocol===1)) {
+          const problem=await require('./diagnostics/combination').outstanding(pool,account.id,deviceId,body);
+          if(problem) return finish(typeof problem==='string'?{shouldBet:false,reason:problem}:problem);
+        }
         const decision = decidePlay({ ...state, request: body, now: Date.now() });
+        if(body.execute===true && decision.settledRound && body.receipt?.basket) {
+          await pool.query(`UPDATE monitor_play_claims SET instruction=instruction||jsonb_build_object('settlement',$4::jsonb)
+            WHERE account_id=$1 AND round_id=$2 AND device_id=$3 AND instruction ? 'basket'`,
+            [account.id,decision.settledRound,deviceId,JSON.stringify({at:Date.now(),lossAt:decision.lossAt??null})]);
+        }
         if (body.execute === true && decision.shouldBet) {
           if (!decision.expiresAt || !deviceId) {
             return finish({ shouldBet: false, reason: 'Execution requires a session and an exact browser observation.' });
           }
           const { number, amount, side, minimumOdds, maximumOdds, expiresAt, mode } = decision;
-          const claim = await pool.query(
+          const reserve = decision.basket ? require('./diagnostics/combination').reserve : (db,id,sql,params)=>db.query(sql,params);
+          const claim = await reserve(pool,account.id,
             `INSERT INTO monitor_play_claims (account_id, round_id, session_id, device_id, observed_at, instruction)
              SELECT s.account_id, $2, s.id, o.device_id, o.observed_at, $6::jsonb
              FROM monitor_sessions s JOIN monitor_browser_observations o USING (account_id)
@@ -426,10 +512,10 @@ function createApi(pool, { decisionLog = createDecisionLog() } = {}) {
                AND s.balance_sequence=$8
              ON CONFLICT (account_id, round_id) DO NOTHING`,
             [account.id, decision.round, session.id, deviceId, decision.observedAt,
-              JSON.stringify({ number, amount, side, minimumOdds, maximumOdds, expiresAt, mode }),
+              JSON.stringify({ number, amount, side, minimumOdds, maximumOdds, basket:decision.basket, expiresAt, mode, decidedAt:Date.now() }),
               expiresAt, session.balance_sequence]
           );
-          if (!claim.rowCount) return finish({ shouldBet: false, reason: 'Round already claimed or session or observation changed.' });
+          if (!claim.rowCount) return finish({ settledRound:decision.settledRound,lossAt:decision.lossAt,shouldBet: false, reason: 'Round already claimed or session or observation changed.' });
           decision.claimed = true;
         }
         return finish({
@@ -565,6 +651,9 @@ function createApi(pool, { decisionLog = createDecisionLog() } = {}) {
           marketClosed: snapshot.marketClosed === true,
           disconnected: snapshot.disconnected === true,
         };
+        const proof=visual.validate(snapshot.visual,clean,observedAt);
+        if (snapshot.visual && !proof) clean.visualIssue='Invalid visual reading';
+        if (proof) clean.visual=proof;
         const odds = {};
         for (const kind of ['back', 'lay', 'odd', 'even']) {
           const table = snapshot.odds?.[kind];
@@ -600,6 +689,12 @@ function createApi(pool, { decisionLog = createDecisionLog() } = {}) {
               checkpoint.capture.startedAt ??= observedAt;
               tx.writeDocument(captureCheckpoint, checkpoint);
               const { capture, total, values, gaps, recent, tableOdds, paperRevision, practice, liveValues: capturedValues } = monitor.state();
+              const priorVisual=tx.readDocument(visual.documentName);
+              if(proof || priorVisual?.length) {
+                const results=visual.update(priorVisual,proof,recent,observedAt);
+                if(JSON.stringify(results)!==JSON.stringify(priorVisual)) tx.writeDocument(visual.documentName,results);
+                capture.visualVerification=results[0];
+              }
               const liveValues = capture.startedAt === observedAt
                 ? recent.filter(round => round.t >= observedAt).map(round => round.n).reverse()
                 : capturedValues;
@@ -691,6 +786,13 @@ function createApi(pool, { decisionLog = createDecisionLog() } = {}) {
         const checked = game.checkSettings(saved?.payload || {});
         if (!checked.ok) return send(409, { error: 'Save valid session limits first.' });
         const limits = Object.fromEntries(limitFields.map(key => [key, checked.settings[key]]));
+        if (url.pathname==='/v1/session/start-positions' && !batch.positions)
+          return send(400,{error:'Missing position configuration.'});
+        if (batch.positions!==undefined) {
+          if(batch.positionProtocol!==1 || (batch.positions!=='history' && !require('./positions').validPlan(batch.positions)))
+            return send(400,{error:'Invalid Back/Lay session configuration.'});
+          limits.positions=batch.positions==='history'?'history':{back:batch.positions.back,lay:batch.positions.lay};
+        }
         await pool.query(expireSessionSql, [account.id]);
         const { rows } = await pool.query(
           `INSERT INTO monitor_sessions (account_id, id, start_balance, limits)

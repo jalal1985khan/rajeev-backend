@@ -1,4 +1,5 @@
 'use strict';
+const {analyzeSkips}=require('./skip-analysis');
 
 // Keep a bounded per-account window. One poll is one evaluation, never a receipt.
 function createDecisionLog({ maxAccounts = 128, capacity = 250, publish } = {}) {
@@ -24,35 +25,16 @@ function createDecisionLog({ maxAccounts = 128, capacity = 250, publish } = {}) 
     };
     const entries = windows.get(accountId) || [];
     windows.delete(accountId);
-    entries.push(event);
+    entries.push({event,deviceId:request.deviceId});
     if (entries.length > capacity) entries.shift();
     windows.set(accountId, entries);
     if (windows.size > maxAccounts) windows.delete(windows.keys().next().value);
     publish?.(accountId, event);
   }
-  function read(accountId) {
-    const events = (windows.get(accountId) || []).slice().reverse();
-    const counts = new Map();
-    for (const event of events) {
-      if (!event.execute || !['skip','review','stop'].includes(event.outcome)) continue;
-      counts.set(event.reason, (counts.get(event.reason) || 0) + 1);
-    }
-    const blockedRequests = Array.from(counts, ([reason, count]) => ({reason,count}))
-      .sort((a,b) => b.count - a.count);
-    // Newest first. A later duplicate poll cannot erase a successful claim.
-    const rounds = new Map();
-    for (const event of events) {
-      if (!event.execute || !event.round) continue;
-      const entry = rounds.get(event.round) || {round:event.round, polls:0,
-        outcome:event.outcome, reason:event.reason};
-      entry.polls++;
-      if (event.outcome === 'claimed') {
-        entry.outcome = 'claimed';
-        entry.reason = event.reason;
-      }
-      rounds.set(event.round, entry);
-    }
-    return { capacity, blockedRequests, rounds: [...rounds.values()], events };
+  function read(accountId,deviceId=null) {
+    const events = (windows.get(accountId) || []).filter(item=>!deviceId || item.deviceId===deviceId)
+      .map(item=>item.event).reverse();
+    return { capacity,...analyzeSkips(events),events };
   }
   return { record, read };
 }

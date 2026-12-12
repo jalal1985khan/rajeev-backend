@@ -1,5 +1,7 @@
 'use strict';
 
+const {expand}=require('./positions');
+const {reconcile}=require('./diagnostics/reconciliation');
 const game = require('../lib/game');
 const { decideAutoBet, evaluateBankrollLimits } = require('../lib/edge');
 
@@ -113,24 +115,11 @@ function decidePlay(input) {
   }
   const updates = {};
   if (pending) {
-    if (!Number.isSafeInteger(pending.observedAt)) {
-      return { ...skip('Unidentified previous receipt. Check My Bet.'), reviewReceipt: true };
-    }
-    // A delayed result can arrive after an unrelated row. Only an unambiguous
-    // quote for the submitted market can settle a receipt, never a player match.
-    const later = rounds.filter(r => r.t > pending.observedAt && r.t <= input.now);
-    const matches = later.filter(r => r.quote?.round === pending.marketRound);
-    if (!later.length && input.now - pending.observedAt < 150000) {
-      return skip('Waiting for the previous bet result.');
-    }
-    const row = matches[0];
-    if (!pending.marketRound || matches.length !== 1 || row.gap ||
-        (row.round && row.round !== pending.marketRound) || !game.isPlayer(row.n) ||
-        !game.isPlayer(pending.number) || !['back', 'lay'].includes(pending.side)) {
-      return { ...skip('Previous bet could not be matched. Check My Bet.'), reviewReceipt: true };
-    }
-    updates.settledRound = pending.marketRound;
-    const lost = pending.side === 'lay' ? row.n === pending.number : row.n !== pending.number;
+    const evidence=input.observation?.visual?.find(x=>x.round===pending.marketRound);
+    const result = reconcile(pending,rounds,input.now,evidence);
+    if (!result.settledRound) return result;
+    const {lost,row,settledRound}=result;
+    updates.settledRound=settledRound;
     if (lost && settings.autoClickPauseAfterLoss) lossAt = Math.max(Number.isSafeInteger(lossAt) ? lossAt : 0, row.t);
   }
   if (Number.isSafeInteger(lossAt)) {
@@ -146,7 +135,7 @@ function decidePlay(input) {
     }
     updates.lossAt = null;
   }
-  return { ...updates, ...evaluate(input) };
+  return { ...updates, ...expand(evaluate(input),input) };
 }
 
 function sessionStop(session, balance, now) {
