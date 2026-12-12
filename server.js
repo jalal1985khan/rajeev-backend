@@ -3,6 +3,7 @@ const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const game = require('../lib/game');
+const { createDecisionLog } = require('./diagnostics/decision-log');
 const { decidePlay, sessionStop } = require('./rules');
 const { analyzeRounds } = require('./analytics');
 const { withMonitorStore, hasBackendCapture, captureCheckpoint } = require('./monitor-store');
@@ -178,7 +179,7 @@ async function readDecisionState(pool, accountId, deviceId) {
   }
 }
 
-function createApi(pool) {
+function createApi(pool, { decisionLog = createDecisionLog() } = {}) {
   const auth = createAuth(pool);
   return http.createServer(async (req, res) => {
     const send = (status, data) => res.writeHead(status, {
@@ -365,6 +366,10 @@ function createApi(pool) {
         if (review.conflict) return send(409, { ...review, error: 'Receipt review changed. Check My Bet again.' });
         return send(200, { ok: true, review });
       }
+      if (url.pathname === '/v1/auto-click/diagnostics') {
+        if (req.method !== 'GET') return send(405, { error: 'Use GET.' });
+        return send(200, decisionLog.read(account.id));
+      }
       if (url.pathname === '/v1/auto-click/decision') {
         if (req.method !== 'POST') return send(405, { error: 'Use POST.' });
         let body;
@@ -388,18 +393,28 @@ function createApi(pool) {
           return send(400, { error: 'Balance must be a finite number >= 0.' });
         }
 
+        let state;
+        const finish = result => {
+          try {
+            decisionLog.record(account.id, body, state, result);
+          } catch {
+            // Logging failure must never turn a committed claim into a failed request.
+            console.error('Decision diagnostics unavailable');
+          }
+          return send(200, result);
+        };
         const expired = await pool.query(expireSessionSql, [account.id]);
-        if (expired.rowCount) return send(200, { shouldBet: false, stopReason: 'time', reason: 'Session time limit reached.' });
-        const state = await readDecisionState(pool, account.id, deviceId);
+        if (expired.rowCount) return finish({ shouldBet: false, stopReason: 'time', reason: 'Session time limit reached.' });
+        state = await readDecisionState(pool, account.id, deviceId);
         const { session, observation } = state;
-        if (state.backendHold) return send(200, {
+        if (state.backendHold) return finish({
           shouldBet: false, reviewReceipt: true, backendHold: state.backendHold,
           reason: 'An earlier backend wager needs review. Check My Bet.',
         });
         const decision = decidePlay({ ...state, request: body, now: Date.now() });
         if (body.execute === true && decision.shouldBet) {
           if (!decision.expiresAt || !deviceId) {
-            return send(200, { shouldBet: false, reason: 'Execution requires a session and an exact browser observation.' });
+            return finish({ shouldBet: false, reason: 'Execution requires a session and an exact browser observation.' });
           }
           const { number, amount, side, minimumOdds, maximumOdds, expiresAt, mode } = decision;
           const claim = await pool.query(
@@ -414,10 +429,10 @@ function createApi(pool) {
               JSON.stringify({ number, amount, side, minimumOdds, maximumOdds, expiresAt, mode }),
               expiresAt, session.balance_sequence]
           );
-          if (!claim.rowCount) return send(200, { shouldBet: false, reason: 'Round already claimed or session or observation changed.' });
+          if (!claim.rowCount) return finish({ shouldBet: false, reason: 'Round already claimed or session or observation changed.' });
           decision.claimed = true;
         }
-        return send(200, {
+        return finish({
           balance: observation?.snapshot?.balance ?? (session ? Number(session.balance) : null),
           startBalance: session ? Number(session.start_balance) : null,
           edge: null, stopReason: null, targetBalance: null, ...decision,
@@ -792,7 +807,14 @@ async function main() {
     return;
   }
   await pool.query('SELECT id FROM monitor_accounts LIMIT 0');
-  createApi(pool).listen(Number(process.env.PORT || 4331), process.env.BIND_HOST || '127.0.0.1');
+  const decisionLog = createDecisionLog({
+    publish(accountId, event) {
+      if (!process.stdout.writableNeedDrain) {
+        console.log(JSON.stringify({ type: 'v32.decision', account: hash(accountId).slice(0,16), ...event }));
+      }
+    },
+  });
+  createApi(pool, { decisionLog }).listen(Number(process.env.PORT || 4331), process.env.BIND_HOST || '127.0.0.1');
 }
 
 module.exports = { createApi };
