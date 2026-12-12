@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>V-32 User Management</title>
+<style>
+:root {
+  color-scheme: dark; --bg:#0e1319; --panel:#151c25; --line:#293442;
+  --text:#e7ecf1; --muted:#a0afbf; --field:#0b1016; --accent:#82b4ff; --good:#72d5a5;
+}
+* { box-sizing:border-box }
+body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui,sans-serif }
+[hidden] { display:none!important }
+.shell { width:min(1120px,calc(100% - 48px)); margin:0 auto }
+header { border-bottom:1px solid var(--line); background:var(--panel) }
+.top { min-height:68px; display:flex; align-items:center; justify-content:space-between; gap:16px }
+.brand { display:flex; align-items:center; gap:12px; font-weight:650 }
+.mark { display:grid; place-items:center; width:36px; height:36px; border-radius:8px; background:#243751; color:#b8d5ff; font-size:12px; letter-spacing:.04em }
+main { padding:44px 0 }
+h1,h2,p { margin:0 }
+h1 { font-size:clamp(26px,4vw,36px); letter-spacing:-.035em; line-height:1.2 }
+h2 { font-size:17px; font-weight:650 }
+.hint { color:var(--muted); font-size:13px; margin-top:5px }
+.intro { margin-bottom:26px }
+.layout { display:grid; grid-template-columns:minmax(0,1.75fr) minmax(270px,1fr); align-items:start; gap:20px }
+.panel { min-width:0; border:1px solid var(--line); border-radius:12px; background:var(--panel) }
+.panel-head { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:16px 20px; border-bottom:1px solid var(--line) }
+.panel-body { padding:20px }
+#signIn { max-width:420px; margin:0 auto }
+label { display:block; font-weight:550; font-size:13px }
+label + label { margin-top:16px }
+input,button { font:inherit; border-radius:7px }
+input { display:block; width:100%; margin-top:6px; padding:9px 11px; color:var(--text); background:var(--field); border:1px solid var(--line) }
+button { padding:7px 12px; border:1px solid var(--line); background:#202b39; color:var(--text); cursor:pointer; font-size:13px; font-weight:600; white-space:nowrap }
+button:hover { background:#2b394b }
+button:disabled { opacity:.55; cursor:wait }
+.primary { background:var(--accent); border-color:var(--accent); color:#09162b; width:100%; margin-top:20px }
+.primary:hover { background:#a4c9ff }
+:focus-visible { outline:2px solid var(--accent); outline-offset:3px }
+table { border-collapse:collapse; width:100%; text-align:left }
+th,td { padding:12px 14px; border-bottom:1px solid var(--line) }
+th { background:#111821; color:var(--muted); font-size:12px; font-weight:650 }
+tbody tr:last-child td { border-bottom:0 }
+th:last-child,td:last-child { text-align:right }
+.username { font-weight:650; overflow-wrap:anywhere }
+.badge { display:inline-block; border-radius:5px; padding:2px 7px; font-size:12px; white-space:nowrap; color:var(--muted); background:#232d3a }
+.badge.enabled { color:var(--good); background:#17332a }
+#status { margin:0 0 16px; padding:10px 14px; border-radius:8px; border:1px solid var(--line); background:var(--panel) }
+#status:empty { display:none }
+#status[data-error=true] { color:#ffaaaa }
+@media(max-width:740px) {
+  .shell { width:calc(100% - 28px) }
+  main { padding:28px 0 }
+  .layout { grid-template-columns:1fr }
+  th,td { padding:10px 8px }
+}
+</style>
+<header><div class="shell top">
+  <div class="brand"><span class="mark" aria-hidden="true">V32</span> V-32 Monitor</div>
+  <button id="logout" hidden>Sign out</button>
+</div></header>
+<main class="shell">
+<p id="status" role="status"></p>
+<section id="signIn" class="panel" aria-labelledby="signInTitle">
+  <div class="panel-head"><h1 id="signInTitle">Admin sign-in</h1></div>
+  <form id="login" class="panel-body">
+    <label>Username<input name="username" required autocomplete="username"></label>
+    <label>Password<input name="password" type="password" required autocomplete="current-password"></label>
+    <button class="primary">Sign in</button>
+  </form>
+</section>
+<section id="manage" hidden aria-labelledby="manageTitle">
+  <div class="intro"><h1 id="manageTitle">User management</h1><p class="hint">Manage who can sign in to V-32 Monitor.</p></div>
+  <div class="layout">
+    <section class="panel" aria-labelledby="usersTitle">
+      <div class="panel-head"><h2 id="usersTitle">Users</h2><span class="hint" id="userCount"></span></div>
+      <table aria-labelledby="usersTitle">
+        <thead><tr><th scope="col">Username</th><th scope="col">Role</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead>
+        <tbody id="users"></tbody>
+      </table>
+    </section>
+    <section class="panel" aria-labelledby="addTitle">
+      <div class="panel-head"><h2 id="addTitle">Add user</h2></div>
+      <form id="create" class="panel-body">
+        <label>Username<input name="username" required pattern="[a-z0-9._\-]{3,64}" autocomplete="off" aria-describedby="usernameHint"></label>
+        <p class="hint" id="usernameHint">3–64 lowercase letters, numbers, dots, underscores or hyphens.</p>
+        <label style="margin-top:16px">Initial password<input name="password" type="password" required minlength="12" maxlength="128" autocomplete="new-password" aria-describedby="passwordHint"></label>
+        <p class="hint" id="passwordHint">At least 12 characters.</p>
+        <button class="primary">Create user</button>
+      </form>
+    </section>
+  </div>
+</section>
+</main>
+<script>
+const get = id => document.getElementById(id);
+let token;
+async function request(path, body) {
+  const headers = {'Content-Type':'application/json'};
+  if (token) headers.Authorization = 'Bearer ' + token;
+  const response = await fetch('/v1/' + path, {
+    method: body ? 'POST' : 'GET', headers, body: body ? JSON.stringify(body) : undefined,
+    redirect: 'error',
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error);
+  return result;
+}
+async function load() {
+  const result = await request('admin/users');
+  const rows = get('users');
+  rows.replaceChildren();
+  get('userCount').textContent = result.users.length + (result.users.length === 1 ? ' user' : ' users');
+  for (const user of result.users) {
+    const row = rows.insertRow();
+    const name = row.insertCell();
+    name.className = 'username';
+    name.textContent = user.username;
+    row.insertCell().textContent = user.admin ? 'Admin' : 'Member';
+    const badge = document.createElement('span');
+    badge.className = user.enabled ? 'badge enabled' : 'badge';
+    badge.textContent = user.enabled ? 'Enabled' : 'Disabled';
+    row.insertCell().append(badge);
+    const actions = row.insertCell();
+    if (!user.admin) {
+      const edit = document.createElement('button');
+      edit.textContent = user.enabled ? 'Disable' : 'Enable';
+      edit.setAttribute('aria-label', edit.textContent + ' ' + user.username);
+      edit.onclick = () => perform(async () => {
+        await request('admin/users/status', {id:user.id,enabled:!user.enabled});
+        await load();
+      }, edit);
+      actions.append(edit);
+    } else actions.textContent = '—';
+  }
+}
+
+async function perform(run, button) {
+  const status = get('status');
+  status.textContent = '';
+  status.dataset.error = 'false';
+  if (button) button.disabled = true;
+  try { await run(); }
+  catch (error) { status.dataset.error = 'true'; status.textContent = error.message; }
+  finally { if (button) button.disabled = false; }
+}
+get('login').onsubmit = event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const body = Object.fromEntries(new FormData(form));
+  form.password.value = '';
+  perform(async () => {
+    const result = await request('auth/login', body);
+    if (!result.admin) throw new Error('Admin sign-in required.');
+    token = result.token;
+    await load();
+    get('signIn').hidden = true;
+    get('manage').hidden = false;
+    get('logout').hidden = false;
+    get('manageTitle').setAttribute('tabindex', '-1');
+    get('manageTitle').focus();
+  }, form.querySelector('button'));
+};
+get('create').onsubmit = event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const body = Object.fromEntries(new FormData(form));
+  form.password.value = '';
+  perform(async () => {
+    await request('admin/users', body);
+    form.reset();
+    await load();
+    get('status').textContent = 'User created.';
+  }, form.querySelector('button'));
+};
+get('logout').onclick = () => perform(async () => {
+  await request('auth/logout', {});
+  token = null;
+  get('users').replaceChildren();
+  get('manage').hidden = true;
+  get('signIn').hidden = false;
+  get('logout').hidden = true;
+  get('login').elements.username.focus();
+}, get('logout'));
+</script>
+</html>

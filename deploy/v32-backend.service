@@ -1,0 +1,25 @@
+[Unit]
+Description=V-32 Monitor API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=v32-monitor
+Group=v32-monitor
+WorkingDirectory=/opt/v32-monitor
+EnvironmentFile=/etc/v32-monitor/backend.env
+Environment=NODE_ENV=production
+Environment=BIND_HOST=127.0.0.1
+Environment=PORT=4331
+ExecStart=/usr/bin/node backend/server.js
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

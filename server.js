@@ -2,12 +2,44 @@ const http = require('node:http');
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
-const { Pool } = require('pg');
 const game = require('../lib/game');
+const { decidePlay, sessionStop } = require('./rules');
 const { analyzeRounds } = require('./analytics');
 const { withMonitorStore, hasBackendCapture, captureCheckpoint } = require('./monitor-store');
 const { createMonitor } = require('../server');
 const { createAuth, createUser } = require('./auth');
+
+const MAX_JSON_BYTES = 256 * 1024;
+const isPlainObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+async function readJsonBody(req, { emptyAsObject = false, requirePlainObject = false, tooLargeError = 'Request body too large.' } = {}) {
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > MAX_JSON_BYTES) {
+      const error = new Error(tooLargeError);
+      error.status = 413;
+      throw error;
+    }
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8');
+  if (emptyAsObject && raw.trim() === '') return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    const error = new Error('Invalid JSON.');
+    error.status = 400;
+    throw error;
+  }
+  if (requirePlainObject && !isPlainObject(parsed)) {
+    const error = new Error('Request body must be a JSON object.');
+    error.status = 400;
+    throw error;
+  }
+  return parsed;
+}
 
 const hash = token => createHash('sha256').update(token).digest('hex');
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
@@ -48,6 +80,58 @@ const readPreferencesSql = `SELECT COALESCE(
      WHERE account_id=$1 AND name='settings.json' ORDER BY device_id LIMIT 1),
     '{}'::jsonb
   ) || COALESCE((SELECT payload FROM monitor_preferences WHERE account_id=$1), '{}'::jsonb) AS payload`;
+
+// Keep preferences, the session, the round log and the quote on one PostgreSQL snapshot.
+async function readDecisionState(pool, accountId, deviceId) {
+  const db = await pool.connect();
+  try {
+    await db.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    const { rows: [prefRow] } = await db.query(readPreferencesSql, [accountId]);
+    const settings = isPlainObject(prefRow?.payload) ? prefRow.payload : {};
+    const { rows: [session] } = await db.query(
+      `SELECT id, started_at, start_balance, limits, COALESCE(balance,start_balance) AS balance, balance_sequence
+       FROM monitor_sessions WHERE account_id=$1 AND ended_at IS NULL`, [accountId]
+    );
+    const { rows: [limitsRow] } = await db.query(`SELECT ${readLimitsSql} AS payload`, [accountId]);
+    const limits = Object.fromEntries(limitFields.map(key =>
+      [key, session?.limits?.[key] ?? limitsRow?.payload?.[key] ?? 0]));
+
+    const { rows: roundRows } = await db.query(
+      `SELECT device_id, payload FROM monitor_rounds
+       WHERE account_id=$1 AND ($2::uuid IS NULL OR device_id = $2)
+       ORDER BY (payload->>'t')::bigint DESC, device_id DESC, sequence DESC
+       LIMIT 1000`,
+      [accountId, deviceId]
+    );
+    const rounds = roundRows
+      .slice()
+      .reverse()
+      .map(row => {
+        const payload = isPlainObject(row?.payload) ? row.payload : null;
+        if (!validRound(payload)) return null;
+        return row?.device_id != null
+          ? { ...payload, device_id: row.device_id }
+          : payload;
+      })
+      .filter(Boolean);
+
+    const { rows: [observation] } = await db.query(
+      `SELECT observed_at, snapshot,
+         (SELECT payload->'capture'->'resultGapPending' FROM monitor_runtime_documents
+          WHERE account_id=o.account_id AND device_id=o.device_id AND name='capture-state.json') AS result_gap
+       FROM monitor_browser_observations o
+       WHERE account_id=$1 AND ($2::uuid IS NULL OR device_id=$2)
+       ORDER BY observed_at DESC LIMIT 1`, [accountId, deviceId]
+    );
+    await db.query('COMMIT');
+    return { settings, limits, session, rounds, observation };
+  } catch (error) {
+    await db.query('ROLLBACK');
+    throw error;
+  } finally {
+    db.release();
+  }
+}
 
 function createApi(pool) {
   const auth = createAuth(pool);
@@ -219,38 +303,58 @@ function createApi(pool) {
         const review = game.reviewQuotedRounds(rows.reverse().map(row => row.payload), back, commission, game.exact().win);
         return send(200, { ...review, currentPaper: review.next });
       }
-      if (req.method === 'POST' && url.pathname === '/v1/auto-click/decision') {
-        const body = await json(req);
-        const { rows: settingsRows } = await pool.query('SELECT payload FROM monitor_settings WHERE account_id=$1', [account.id]);
-        const s = { ...(settingsRows[0]?.payload || {}), ...(body.settings || {}) };
-        if (!s.autoClick) return send(200, { shouldBet: false, reason: 'Auto-click is disabled.' });
-        const amount = Number(s.autoClickAmount);
-        if (!(amount > 0)) return send(200, { shouldBet: false, reason: 'Auto-click amount must be greater than 0.' });
-        const remaining = Number(body.remaining);
-        if (Number.isFinite(remaining) && remaining <= 2) {
-          return send(200, { shouldBet: false, reason: 'Betting clock reached the 2s cutoff.' });
+      if (url.pathname === '/v1/auto-click/decision') {
+        if (req.method !== 'POST') return send(405, { error: 'Use POST.' });
+        let body;
+        try {
+          body = await readJsonBody(req, {
+            emptyAsObject: true,
+            requirePlainObject: true,
+            tooLargeError: 'Decision request too large.',
+          });
+        } catch (error) {
+          return send(error.status || 400, { error: error.message });
         }
-        const pick = String(s.autoClickNumber || 'auto');
-        if (['8', '9', '10', '11'].includes(pick)) {
-          return send(200, { shouldBet: true, number: Number(pick), amount, side: 'back', mode: 'fixed' });
+
+        const deviceId = body.deviceId === undefined || body.deviceId === null ? null : body.deviceId;
+        if (deviceId !== null && (typeof deviceId !== 'string' || !uuid.test(deviceId))) {
+          return send(400, { error: 'Invalid device UUID.' });
         }
-        const { rows: roundRows } = await pool.query(
-          `SELECT payload FROM monitor_rounds WHERE account_id=$1 ORDER BY (payload->>'t')::bigint DESC, sequence DESC LIMIT 200`,
-          [account.id]
-        );
-        const recent = roundRows.reverse().map(r => r.payload).filter(validRound);
-        const review = game.reviewQuotedRounds(recent, body.back || null, s.historyCommissionPct ?? null, game.exact().win);
-        const nextNum = Number(review?.next?.number);
-        if (![8, 9, 10, 11].includes(nextNum)) {
-          return send(200, { shouldBet: false, reason: review?.next?.reason || 'No eligible bet for this round.' });
+
+        const hasExplicitBalance = body.balance !== undefined && body.balance !== null;
+        if (hasExplicitBalance && (!Number.isFinite(body.balance) || body.balance < 0)) {
+          return send(400, { error: 'Balance must be a finite number >= 0.' });
+        }
+
+        const expired = await pool.query(expireSessionSql, [account.id]);
+        if (expired.rowCount) return send(200, { shouldBet: false, stopReason: 'time', reason: 'Session time limit reached.' });
+        const state = await readDecisionState(pool, account.id, deviceId);
+        const { session, observation } = state;
+        const decision = decidePlay({ ...state, request: body, now: Date.now() });
+        if (body.execute === true && decision.shouldBet) {
+          if (!decision.expiresAt || !deviceId) {
+            return send(200, { shouldBet: false, reason: 'Execution requires a session and an exact browser observation.' });
+          }
+          const { number, amount, side, minimumOdds, maximumOdds, expiresAt, mode } = decision;
+          const claim = await pool.query(
+            `INSERT INTO monitor_play_claims (account_id, round_id, session_id, device_id, observed_at, instruction)
+             SELECT s.account_id, $2, s.id, o.device_id, o.observed_at, $6::jsonb
+             FROM monitor_sessions s JOIN monitor_browser_observations o USING (account_id)
+             WHERE s.account_id=$1 AND s.id=$3 AND s.ended_at IS NULL AND o.device_id=$4
+               AND o.observed_at=$5 AND o.snapshot->>'round'=$2 AND clock_timestamp() < to_timestamp($7::double precision / 1000)
+               AND s.balance_sequence=$8
+             ON CONFLICT (account_id, round_id) DO NOTHING`,
+            [account.id, decision.round, session.id, deviceId, decision.observedAt,
+              JSON.stringify({ number, amount, side, minimumOdds, maximumOdds, expiresAt, mode }),
+              expiresAt, session.balance_sequence]
+          );
+          if (!claim.rowCount) return send(200, { shouldBet: false, reason: 'Round already claimed or session or observation changed.' });
+          decision.claimed = true;
         }
         return send(200, {
-          shouldBet: true,
-          number: nextNum,
-          amount,
-          side: 'back',
-          mode: pick === 'prediction' ? 'prediction' : 'auto',
-          minimumOdds: review?.next?.minimumOdds ?? undefined,
+          balance: observation?.snapshot?.balance ?? (session ? Number(session.balance) : null),
+          startBalance: session ? Number(session.start_balance) : null,
+          edge: null, stopReason: null, targetBalance: null, ...decision,
         });
       }
       if (!practiceAction && !captureControl && !observations && !sessionAction && !sessionLimits && !preferences && url.pathname !== '/v1/rounds') return send(404, { error: 'Not found.' });
@@ -471,15 +575,12 @@ function createApi(pool) {
             }
             let current = session;
             if (!session.ended_at && sequence > Number(session.balance_sequence)) {
-              const status = game.sessionStatus(session.limits, {
-                active: true, balance, startBalance: Number(session.start_balance),
-                startedAt: session.started_at.getTime(),
-              });
+              const endReason = sessionStop(session, balance, Date.now());
               const { rows } = await db.query(
                 `UPDATE monitor_sessions SET balance=$3, balance_sequence=$4, end_reason=$5,
                    ended_at=CASE WHEN $5::text IS NULL THEN NULL ELSE now() END
                  WHERE account_id=$1 AND id=$2 RETURNING *`,
-                [account.id, batch.id, balance, sequence, status.reached]
+                [account.id, batch.id, balance, sequence, endReason]
               );
               current = rows[0];
             }
@@ -601,6 +702,7 @@ function createApi(pool) {
 
 async function main() {
   if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required.');
+  const { Pool } = require('pg');
   const pool = new Pool({ connectionString: process.env.DATABASE_URL });
   const command = process.argv[2];
   if (command === 'migrate' || command === 'create-account' || command === 'create-user') {

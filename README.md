@@ -16,7 +16,8 @@ node backend/server.js
 The API binds to `127.0.0.1:4331` by default. Put it behind an HTTPS reverse
 proxy and run the process under your service manager. The optional
 `BIND_HOST` and `PORT` environment variables set the listener. GET
-`/healthz` reports process liveness. After deployment, verify database access
+`/healthz` reports process liveness. GET `/readyz` returns HTTP 200 when the API can query
+PostgreSQL and HTTP 503 when it cannot. After deployment, verify account access
 with an authenticated GET to `/v1/rounds?limit=1`.
 
 The existing Mac and legacy data already have separate accounts in the
@@ -38,5 +39,77 @@ legacy completed-round uploads and local imports for that device.
 
 The backend capture path has been tested using a demo browser and DigitalOcean
 PostgreSQL. The daily-use Mac profile still needs live acceptance testing.
-Live wager submission is outside the current backend implementation.
+## Automated play
+
+Run `node backend/server.js migrate` before updating the service and desktop together.
+The migration creates `monitor_play_claims`. The desktop needs a configured backend,
+an active session started with Auto-click enabled and an acknowledged browser observation.
+Without the backend, automated submission stays off.
+
+The desktop sends `POST /v1/auto-click/decision` after the observation is accepted.
+For example, the following request asks for a preview using persisted state.
+
+```json
+{
+  "deviceId": "11111111-1111-4111-8111-111111111111",
+  "sessionId": "22222222-2222-4222-8222-222222222222",
+  "round": "TABLE123",
+  "observedAt": 1800000000000
+}
+```
+
+The IDs and timestamp must match the session and latest device observation. Saved
+preferences select the strategy. Session limits are frozen at session start.
+History mode evaluates the odds and statistical evidence for Back and Lay.
+Prediction mode uses the same automatic pick as analytics. Fixed targets use Back.
+Smart streak takes precedence when enabled and the backend checks the adjusted stake.
+Decisions use up to 1,000 device rounds. Prices must be fresh, with more than five
+seconds and at most 25 seconds on the clock. A skip includes `reason` and a reached
+limit includes `stopReason`. Legacy requests without a session and observation
+identity can preview a strategy with an unknown timer and cannot claim a round.
+
+The desktop includes `execute: true` and its session consent and receipt journal.
+Approval requires an atomic claim per account and round. The app checks `claimed`,
+session, round, observation, expiry and the returned price bound before submitting.
+A lost response consumes the claim. A claim records permission, never proof of
+acceptance. The browser verifies the receipt, which the backend matches to a quoted
+round on the next decision. An ambiguous result requires review in My Bet.
+
+Run `npm test` from the project root. With PostgreSQL tools available,
+`node --test tests/postgres-demo.js` also tests the API against a temporary
+database on a private socket, including two competing claims.
+
 # rajeev-backend
+
+To open the Mac app from Finder, put the same connection values in
+`~/Library/Application Support/V-32 Monitor/backend-client.json`:
+
+```json
+{
+  "url": "https://monitor.example.com",
+  "token": "<account token>",
+  "deviceId": "<matching device UUID>",
+  "attribution": true
+}
+```
+
+Set file permissions to `0600` and relaunch the app after editing it. Environment
+variables can override individual fields. Keep the PostgreSQL connection string
+on the backend host.
+
+## Ubuntu Droplet service
+
+The bundle includes `backend/deploy/v32-backend.service` for systemd and
+`backend/deploy/Caddyfile.example` for HTTPS. Extract the release into
+`/opt/v32-monitor` and install dependencies there. The service expects Node 22
+at `/usr/bin/node`, a dedicated `v32-monitor` system user and group, and a
+root-owned `/etc/v32-monitor/backend.env` with permissions `0600`. Make the
+cluster CA readable by the service and keep it outside home directories.
+
+Run the migration using the protected service environment. Install the unit
+as `/etc/systemd/system/v32-backend.service`, reload systemd, and start the
+service. Check `http://127.0.0.1:4331/healthz` from the droplet. Add the Caddy
+site block using your actual API hostname, integrating it with any existing
+proxy configuration. Point that hostname’s DNS record at the droplet and
+allow the proxy’s HTTP and HTTPS traffic. The Mac app uses the resulting
+HTTPS base URL.
