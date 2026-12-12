@@ -79,7 +79,52 @@ const readPreferencesSql = `SELECT COALESCE(
     (SELECT payload FROM monitor_import_documents
      WHERE account_id=$1 AND name='settings.json' ORDER BY device_id LIMIT 1),
     '{}'::jsonb
-  ) || COALESCE((SELECT payload FROM monitor_preferences WHERE account_id=$1), '{}'::jsonb) AS payload`;
+  ) || COALESCE((SELECT payload FROM monitor_preferences WHERE account_id=$1), '{}'::jsonb) AS payload,
+  (SELECT device_id::text || '/' || xmin::text FROM monitor_import_documents
+   WHERE account_id=$1 AND name='settings.json' ORDER BY device_id LIMIT 1) AS source_version`;
+
+// A review applies only to the imported settings revision the user saw.
+function preferencesFor(accountId, row) {
+  const settings = { ...row?.payload };
+  if (!settings.autoClickReceiptHold) return { settings, backendHold: null };
+  const key = hash(JSON.stringify([accountId, row.source_version, settings.autoClickReceiptHoldReason]));
+  if (settings.receiptReview?.backendHold !== key) return { settings, backendHold: key };
+  settings.autoClickReceiptHold = false;
+  delete settings.autoClickReceiptHoldReason;
+  return { settings, backendHold: null };
+}
+
+async function recordReview(pool, accountId, review) {
+  const db = await pool.connect();
+  try {
+    await db.query('BEGIN');
+    await db.query('SELECT id FROM monitor_accounts WHERE id=$1 FOR UPDATE', [accountId]);
+    const { rows: [row] } = await db.query(readPreferencesSql, [accountId]);
+    const { settings, backendHold } = preferencesFor(accountId, row);
+    const previous = settings[review.backendHold ? 'receiptReview' : 'desktopReview'];
+    if (previous?.id === review.id) {
+      await db.query('COMMIT');
+      const same = previous.outcome === review.outcome && previous.backendHold === review.backendHold;
+      return same && (!backendHold || !review.backendHold) ? previous : { conflict: true, backendHold };
+    }
+    if (review.backendHold && review.backendHold !== backendHold) {
+      await db.query('ROLLBACK');
+      return { conflict: true, backendHold };
+    }
+    const saved = { ...review, at: Date.now() };
+    const patch = review.backendHold ? { receiptReview: saved } : { desktopReview: saved };
+    await db.query(`INSERT INTO monitor_preferences(account_id,payload) VALUES ($1,$2::jsonb)
+      ON CONFLICT (account_id) DO UPDATE SET payload=monitor_preferences.payload || EXCLUDED.payload`,
+      [accountId, JSON.stringify(patch)]);
+    await db.query('COMMIT');
+    return saved;
+  } catch (error) {
+    await db.query('ROLLBACK');
+    throw error;
+  } finally {
+    db.release();
+  }
+}
 
 // Keep preferences, the session, the round log and the quote on one PostgreSQL snapshot.
 async function readDecisionState(pool, accountId, deviceId) {
@@ -87,7 +132,7 @@ async function readDecisionState(pool, accountId, deviceId) {
   try {
     await db.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
     const { rows: [prefRow] } = await db.query(readPreferencesSql, [accountId]);
-    const settings = isPlainObject(prefRow?.payload) ? prefRow.payload : {};
+    const { settings, backendHold } = preferencesFor(accountId, prefRow);
     const { rows: [session] } = await db.query(
       `SELECT id, started_at, start_balance, limits, COALESCE(balance,start_balance) AS balance, balance_sequence
        FROM monitor_sessions WHERE account_id=$1 AND ended_at IS NULL`, [accountId]
@@ -124,7 +169,7 @@ async function readDecisionState(pool, accountId, deviceId) {
        ORDER BY observed_at DESC LIMIT 1`, [accountId, deviceId]
     );
     await db.query('COMMIT');
-    return { settings, limits, session, rounds, observation };
+    return { settings, backendHold, limits, session, rounds, observation };
   } catch (error) {
     await db.query('ROLLBACK');
     throw error;
@@ -244,7 +289,7 @@ function createApi(pool) {
       if (preferences && req.method === 'GET') {
         const { rows: [saved] } = await pool.query(readPreferencesSql, [account.id]);
         const { rows: [limits] } = await pool.query(`SELECT ${readLimitsSql} AS payload`, [account.id]);
-        const settings = { ...saved.payload };
+        const { settings } = preferencesFor(account.id, saved);
         for (const key of limitFields) if (limits.payload && Object.hasOwn(limits.payload, key)) settings[key] = limits.payload[key];
         return send(200, { settings });
       }
@@ -303,6 +348,23 @@ function createApi(pool) {
         const review = game.reviewQuotedRounds(rows.reverse().map(row => row.payload), back, commission, game.exact().win);
         return send(200, { ...review, currentPaper: review.next });
       }
+      if (url.pathname === '/v1/auto-click/review') {
+        if (req.method !== 'POST') return send(405, { error: 'Use POST.' });
+        let body;
+        try {
+          body = await readJsonBody(req, { requirePlainObject: true });
+        } catch (error) {
+          return send(error.status || 400, { error: error.message });
+        }
+        const { id, outcome, backendHold } = body;
+        if (typeof id !== 'string' || !uuid.test(id) || !['won','lost','void'].includes(outcome) ||
+            !(backendHold === null || (typeof backendHold === 'string' && /^[a-f0-9]{64}$/.test(backendHold)))) {
+          return send(400, { error: 'Invalid receipt review.' });
+        }
+        const review = await recordReview(pool, account.id, { id, outcome, backendHold });
+        if (review.conflict) return send(409, { ...review, error: 'Receipt review changed. Check My Bet again.' });
+        return send(200, { ok: true, review });
+      }
       if (url.pathname === '/v1/auto-click/decision') {
         if (req.method !== 'POST') return send(405, { error: 'Use POST.' });
         let body;
@@ -330,6 +392,10 @@ function createApi(pool) {
         if (expired.rowCount) return send(200, { shouldBet: false, stopReason: 'time', reason: 'Session time limit reached.' });
         const state = await readDecisionState(pool, account.id, deviceId);
         const { session, observation } = state;
+        if (state.backendHold) return send(200, {
+          shouldBet: false, reviewReceipt: true, backendHold: state.backendHold,
+          reason: 'An earlier backend wager needs review. Check My Bet.',
+        });
         const decision = decidePlay({ ...state, request: body, now: Date.now() });
         if (body.execute === true && decision.shouldBet) {
           if (!decision.expiresAt || !deviceId) {

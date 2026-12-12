@@ -106,20 +106,32 @@ function decidePlay(input) {
   const { rounds, settings, request } = input;
   const pending = request.receipt;
   let lossAt = request.lossAt;
+  // Preserve recovery even if the desktop lost the acknowledgment or restarted.
+  for (const review of [settings.receiptReview, settings.desktopReview]) {
+    if (review?.outcome === 'lost' && Number.isSafeInteger(review.at) &&
+        (!Number.isSafeInteger(lossAt) || review.at > lossAt)) lossAt = review.at;
+  }
   const updates = {};
   if (pending) {
     if (!Number.isSafeInteger(pending.observedAt)) {
       return { ...skip('Unidentified previous receipt. Check My Bet.'), reviewReceipt: true };
     }
-    const row = rounds.find(r => r.t > pending.observedAt);
-    if (!row) return skip('Waiting for the previous bet result.');
-    if (row.gap || !pending.marketRound || row.quote?.round !== pending.marketRound ||
+    // A delayed result can arrive after an unrelated row. Only an unambiguous
+    // quote for the submitted market can settle a receipt, never a player match.
+    const later = rounds.filter(r => r.t > pending.observedAt && r.t <= input.now);
+    const matches = later.filter(r => r.quote?.round === pending.marketRound);
+    if (!later.length && input.now - pending.observedAt < 150000) {
+      return skip('Waiting for the previous bet result.');
+    }
+    const row = matches[0];
+    if (!pending.marketRound || matches.length !== 1 || row.gap ||
+        (row.round && row.round !== pending.marketRound) || !game.isPlayer(row.n) ||
         !game.isPlayer(pending.number) || !['back', 'lay'].includes(pending.side)) {
       return { ...skip('Previous bet could not be matched. Check My Bet.'), reviewReceipt: true };
     }
     updates.settledRound = pending.marketRound;
     const lost = pending.side === 'lay' ? row.n === pending.number : row.n !== pending.number;
-    if (lost && settings.autoClickPauseAfterLoss) lossAt = row.t;
+    if (lost && settings.autoClickPauseAfterLoss) lossAt = Math.max(Number.isSafeInteger(lossAt) ? lossAt : 0, row.t);
   }
   if (Number.isSafeInteger(lossAt)) {
     let hits = 0;
