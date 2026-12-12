@@ -7,6 +7,7 @@ const game = require('../lib/game');
 const { analyzeRounds } = require('./analytics');
 const { withMonitorStore, hasBackendCapture, captureCheckpoint } = require('./monitor-store');
 const { createMonitor } = require('../server');
+const { createAuth, createUser } = require('./auth');
 
 const hash = token => createHash('sha256').update(token).digest('hex');
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
@@ -49,6 +50,7 @@ const readPreferencesSql = `SELECT COALESCE(
   ) || COALESCE((SELECT payload FROM monitor_preferences WHERE account_id=$1), '{}'::jsonb) AS payload`;
 
 function createApi(pool) {
+  const auth = createAuth(pool);
   return http.createServer(async (req, res) => {
     const send = (status, data) => res.writeHead(status, {
       'Content-Type': 'application/json', 'Cache-Control': 'no-store',
@@ -59,11 +61,33 @@ function createApi(pool) {
       if (req.method === 'GET' && url.pathname === '/healthz') {
         return send(200, { ok: true });
       }
+      if (req.method === 'GET' && url.pathname === '/readyz') {
+        try {
+          await pool.query({
+            text: 'SELECT id FROM monitor_accounts LIMIT 0',
+            query_timeout: 3000,
+          });
+          return send(200, { ok: true });
+        } catch {
+          return send(503, { ok: false });
+        }
+      }
       const token = /^Bearer ([0-9a-f]{64})$/.exec(req.headers.authorization || '')?.[1];
+      if (req.method === 'GET' && url.pathname === '/admin') {
+        return res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
+          'Content-Security-Policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+        }).end(readFileSync(join(__dirname, 'admin.html')));
+      }
+      if (url.pathname.startsWith('/v1/auth/') || url.pathname.startsWith('/v1/admin/')) {
+        return await auth.handle(req, url.pathname, token, send);
+      }
       if (!token) return send(401, { error: 'Account token required.' });
-      const { rows: [account] } = await pool.query(
-        'SELECT id FROM monitor_accounts WHERE token_hash = $1', [hash(token)]
-      );
+      const user = await auth.principal(token);
+      const account = user ? { id: user.account_id } : (await pool.query(
+        `SELECT a.id FROM monitor_accounts a WHERE a.token_hash = $1
+         AND NOT EXISTS (SELECT 1 FROM monitor_users u WHERE u.account_id=a.id)`, [hash(token)]
+      )).rows[0];
       if (!account) return send(401, { error: 'Invalid account token.' });
       if (req.method === 'GET' && url.pathname === '/v1/odds/exact') {
         const known = {};
@@ -194,6 +218,40 @@ function createApi(pool) {
         }
         const review = game.reviewQuotedRounds(rows.reverse().map(row => row.payload), back, commission, game.exact().win);
         return send(200, { ...review, currentPaper: review.next });
+      }
+      if (req.method === 'POST' && url.pathname === '/v1/auto-click/decision') {
+        const body = await json(req);
+        const { rows: settingsRows } = await pool.query('SELECT payload FROM monitor_settings WHERE account_id=$1', [account.id]);
+        const s = { ...(settingsRows[0]?.payload || {}), ...(body.settings || {}) };
+        if (!s.autoClick) return send(200, { shouldBet: false, reason: 'Auto-click is disabled.' });
+        const amount = Number(s.autoClickAmount);
+        if (!(amount > 0)) return send(200, { shouldBet: false, reason: 'Auto-click amount must be greater than 0.' });
+        const remaining = Number(body.remaining);
+        if (Number.isFinite(remaining) && remaining <= 2) {
+          return send(200, { shouldBet: false, reason: 'Betting clock reached the 2s cutoff.' });
+        }
+        const pick = String(s.autoClickNumber || 'auto');
+        if (['8', '9', '10', '11'].includes(pick)) {
+          return send(200, { shouldBet: true, number: Number(pick), amount, side: 'back', mode: 'fixed' });
+        }
+        const { rows: roundRows } = await pool.query(
+          `SELECT payload FROM monitor_rounds WHERE account_id=$1 ORDER BY (payload->>'t')::bigint DESC, sequence DESC LIMIT 200`,
+          [account.id]
+        );
+        const recent = roundRows.reverse().map(r => r.payload).filter(validRound);
+        const review = game.reviewQuotedRounds(recent, body.back || null, s.historyCommissionPct ?? null, game.exact().win);
+        const nextNum = Number(review?.next?.number);
+        if (![8, 9, 10, 11].includes(nextNum)) {
+          return send(200, { shouldBet: false, reason: review?.next?.reason || 'No eligible bet for this round.' });
+        }
+        return send(200, {
+          shouldBet: true,
+          number: nextNum,
+          amount,
+          side: 'back',
+          mode: pick === 'prediction' ? 'prediction' : 'auto',
+          minimumOdds: review?.next?.minimumOdds ?? undefined,
+        });
       }
       if (!practiceAction && !captureControl && !observations && !sessionAction && !sessionLimits && !preferences && url.pathname !== '/v1/rounds') return send(404, { error: 'Not found.' });
       if ((practiceAction || captureControl) && req.method !== 'POST') return send(405, { error: 'Use POST.' });
@@ -346,9 +404,8 @@ function createApi(pool) {
             const { rows: [preferences] } = await tx.db.query(readPreferencesSql, [account.id]);
             const monitor = createMonitor({
               store: {
-                ...store, loadSession: () => null,
-                loadSettings: () => ({ ...preferences.payload, autoClick: false }),
-                loadBetTracking: () => ({ pending: [], submitting: false }),
+                ...store,
+                loadSettings: () => preferences.payload,
               },
               observationState: savedState, embedded: { close() {} },
             });
@@ -546,10 +603,15 @@ async function main() {
   if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required.');
   const pool = new Pool({ connectionString: process.env.DATABASE_URL });
   const command = process.argv[2];
-  if (command === 'migrate' || command === 'create-account') {
+  if (command === 'migrate' || command === 'create-account' || command === 'create-user') {
     try {
       if (command === 'migrate') {
         await pool.query(readFileSync(join(__dirname, 'schema.sql'), 'utf8'));
+      } else if (command === 'create-user') {
+        const [username, accountId, deviceId, role] = process.argv.slice(3);
+        const password = readFileSync(0, 'utf8').replace(/\r?\n$/, '');
+        const id = await createUser(pool, { username, password, accountId, deviceId, admin: role === 'admin' });
+        console.log(JSON.stringify({ id }));
       } else {
         const id = randomUUID();
         const token = randomBytes(32).toString('hex');
