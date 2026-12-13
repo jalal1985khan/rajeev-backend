@@ -18,6 +18,14 @@ function attributedWinners({rounds,observation,now}) {
 // Size only after selection. Never increase a stake to recover a prior loss.
 function sizeStake(input, legs, maximum, combined=false) {
   const {settings,trace}=input;
+  if(settings.autoClickAmountMode==='fixed') {
+    const amount=settings.autoClickFixedAmount;
+    if(!Number.isSafeInteger(amount)||amount<1) throw Error('Invalid fixed stake.');
+    if(combined && amount<100) throw Error('Combinations require at least ₹100 per bet.');
+    trace?.(`Fixed stake · ₹${amount} × ${legs.length} · maximum ₹${maximum} each including Lay liability · round cap ₹${settings.autoClickAmount}`);
+    if(amount>maximum) throw Error('Fixed stake of ₹'+amount+' per bet exceeds the round cap including Lay liability.');
+    return amount;
+  }
   const minimum=combined?100:Math.min(100,settings.autoClickAmount);
   if(maximum<minimum) throw Error('Round cap cannot cover ₹100 per bet including Lay liability.');
   const winners=attributedWinners(input);

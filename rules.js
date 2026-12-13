@@ -1,7 +1,7 @@
 'use strict';
 
 const {sizeStake}=require('./sizing');
-const {expand,independentPlan}=require('./positions');
+const {expand,independentPlan,layCount}=require('./positions');
 const {reconcile}=require('./diagnostics/reconciliation');
 const game = require('../lib/game');
 const { decideAutoBet, evaluateBankrollLimits } = require('../lib/edge');
@@ -20,14 +20,16 @@ function evaluate({ settings, limits, session, rounds, observation, request, now
   const startBalance = Number(session?.start_balance);
   const startedAt = new Date(session?.started_at).getTime();
   const balance = snapshot?.balance ?? Number(session?.balance);
-  const risk = { settings, limits, session, now, stake: Math.min(100,settings.autoClickAmount) };
+  const risk = { settings, limits, session, now, stake: settings.autoClickAmountMode==='fixed'?settings.autoClickFixedAmount:Math.min(100,settings.autoClickAmount) };
   trace?.(`Session · auto ${settings.autoClick ? 'on':'off'} · armed ${request.sessionArmed !== false} · strategy ${settings.autoClickSmartStreak?'streak':settings.autoClickNumber ?? 'auto'} · cap ₹${settings.autoClickAmount} · ${session?.limits?.positions ? 'combinations':'single'} · ${rounds.length} history rows`);
   trace?.(`Limits · budget ₹${limits.budget||0} · loss ₹${limits.lossLimit||0} · profit ₹${limits.profitTarget||0} · elapsed ${Number.isFinite(startedAt)?Math.floor((now-startedAt)/1000):'?'}s · limit ${limits.timeLimitMin||0} min (0 = off)`);
   trace?.('Loss check · '+(limits.riskControls?.afterSettlement?'after settlement':'before submission')+
     ' · automatic 2× target '+(limits.riskControls?.target2x===false?'off':'on'));
   if (settings.autoClick !== true) return skip('Auto-click is disabled.');
   if (request.sessionArmed === false) return skip('Auto-click was not enabled at session start.');
-  if (!Number.isFinite(settings.autoClickAmount) || risk.stake <= 0) return skip('Invalid auto-click amount.');
+  if (!['auto','fixed'].includes(settings.autoClickAmountMode??'auto') ||
+      !Number.isFinite(settings.autoClickAmount) || !Number.isFinite(risk.stake) ||
+      risk.stake>settings.autoClickAmount || risk.stake <= 0) return skip('Invalid auto-click amount.');
   if (!session || session.ended_at || session.active === false || (strict && session.id !== request.sessionId)) {
     return skip('No matching active session.', 'session');
   }
@@ -73,7 +75,8 @@ function evaluate({ settings, limits, session, rounds, observation, request, now
       (lay != null && !game.PLAYERS.every(n => validPrice(lay[n])))) return skip('Missing or invalid market odds.');
 
   const independent=session.limits?.positions==='independent';
-  let decision=selectStrategy({settings,risk,rounds,balance,remaining,back,lay,trace,independent});
+  let decision=selectStrategy({settings,risk,rounds,balance,remaining,back,lay,trace,
+    backOnly:independent || layCount(session.limits?.positions)>0});
   if (independent) {
     if (decision.stopReason) return decision;
     try {
@@ -109,7 +112,7 @@ function evaluate({ settings, limits, session, rounds, observation, request, now
   return { ...decision, sessionId: session.id, round: snapshot.round, observedAt, expiresAt, cutoff };
 }
 
-function selectStrategy({settings,risk,rounds,balance,remaining,back,lay,trace,independent}) {
+function selectStrategy({settings,risk,rounds,balance,remaining,back,lay,trace,backOnly}) {
   const pick = String(settings.autoClickNumber ?? 'auto');
   const history = rounds.map(row => row.n);
   if (settings.autoClickSmartStreak || pick !== 'auto') {
@@ -133,7 +136,7 @@ function selectStrategy({settings,risk,rounds,balance,remaining,back,lay,trace,i
     return { shouldBet: true, mode, number, amount, side: 'back', minimumOdds: back[number],
       maximumOdds: null, targetBalance: check.targetBalance, reason: 'Approved by ' + mode + ' strategy.' };
   } else {
-    return decideAutoBet({ ...risk, settings:{...settings,autoClickAmount:risk.stake}, balance, remaining, rounds, back, lay, backOnly:independent, trace });
+    return decideAutoBet({ ...risk, settings:{...settings,autoClickAmount:risk.stake}, balance, remaining, rounds, back, lay, backOnly, trace });
   }
 }
 

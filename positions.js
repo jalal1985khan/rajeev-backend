@@ -109,6 +109,50 @@ function independentPlan(base,input) {
   return {target,sample:n,plan:{back,lay:best?[best.number]:[]}};
 }
 
+// A session chooses the maximum count, never a quota. Keep the existing
+// Back strategy and consider only the three other players at current prices.
+const layCounts=new Map([['medium',1],['aggressive',2],['attack',3]]);
+function layCount(mode) { return layCounts.get(mode)??0; }
+
+function pairedPlan(target,input,mode) {
+  const {settings,observation,trace}=input;
+  const odds=observation.snapshot.odds;
+  const fee=settings.historyCommissionPct;
+  if(!Number.isFinite(fee)||fee<0||fee>100) throw Error('Set the exchange fee or select No fee for Back + Lay.');
+  if(!odds?.lay) throw Error('Back + Lay requires live Lay prices.');
+  const winners=attributedWinners(input);
+  const sample=winners.length;
+  const minimum=settings.autoClickAmountMode==='fixed'?settings.autoClickFixedAmount:100;
+  const cap=settings.autoClickAmount;
+  const limit=layCount(mode);
+  trace?.(`Back + Lay · ${mode} · Back P${target} · up to ${limit} Lays · ${sample} rounds · fee ${fee}%`);
+  const lay=[];
+  if(sample<100) {
+    trace?.('Back only · need 100 unique completed rounds to evaluate Lays.');
+  } else {
+    const candidates=PLAYERS.filter(number=>number!==target).map(number=>{
+      const wins=winners.filter(n=>n===number).length;
+      const {high}=wilsonBounds(wins,sample);
+      const price=odds.lay[number];
+      const ev=layEv(high,price,fee/100);
+      const reserve=Math.ceil(100*minimum*Math.max(1,price-1)-1e-8)/100;
+      return {number,price,ev,reserve,wins};
+    }).sort((a,b)=>b.ev-a.ev||a.reserve-b.reserve||a.number-b.number);
+    let reserved=minimum;
+    for(const c of candidates) {
+      const next=Math.round((reserved+c.reserve)*100)/100;
+      const reason=!(c.ev>0)?'nonpositive return':lay.length>=limit?'mode limit':
+        next>cap?'exceeds round cap':'included';
+      trace?.(`Lay P${c.number} @ ${c.price} · ${c.wins}/${sample} wins · conservative EV ${(100*c.ev).toFixed(2)}% · minimum total ₹${next} / ₹${cap} · ${reason}`);
+      if(reason==='included') {
+        lay.push(c.number);
+        reserved=next;
+      }
+    }
+  }
+  return {target,sample,plan:{back:true,lay}};
+}
+
 function expand(decision,input) {
   const {session,settings,request,observation,limits,now}=input;
   const plan=session?.limits?.positions;
@@ -117,11 +161,14 @@ function expand(decision,input) {
   if(request.execute && request.positionProtocol!==1) return reject('This session requires a combination-capable desktop.');
   const independent=plan==='independent';
   if(!independent && plan!=='history' && decision.side!=='back') return reject('No Back prediction for this combination.');
-  if(!independent && settings.autoClickSmartStreak) return reject('Combination mode requires a fixed round risk cap.');
+  const paired=layCount(plan)>0;
+  if(!paired && !independent && settings.autoClickSmartStreak) return reject('Combination mode requires a fixed round risk cap.');
   try {
     const snapshot=observation.snapshot;
     const fee=settings.historyCommissionPct??0;
-    const selection=independent?decision.selection:plan==='history'?historyPlan(input.rounds,snapshot.odds,fee,input.trace):{plan,target:decision.number};
+    const selection=paired?pairedPlan(decision.number,input,plan):
+      independent?decision.selection:
+      plan==='history'?historyPlan(input.rounds,snapshot.odds,fee,input.trace):{plan,target:decision.number};
     const basket=planPositions(selection.target,selection.plan,snapshot.odds,settings.autoClickAmount,fee,input);
     if(input.trace) {
       for(const l of basket.legs) input.trace(`Planned · ${l.side} P${l.number} ₹${l.amount} @ ${l.price} · liability ₹${(l.amount*(l.side==='lay'?l.price-1:1)).toFixed(2)}`);
@@ -136,7 +183,7 @@ function expand(decision,input) {
     }
     return {shouldBet:true,mode:'positions',basket,round:decision.round,sessionId:decision.sessionId,
       observedAt:decision.observedAt,cutoff:decision.cutoff,expiresAt:decision.expiresAt,
-      reason:independent?'Approved '+basket.legs.map(l=>l.side+' P'+l.number+' ₹'+l.amount).join(' + ')+'.':'Approved combined positions for P'+basket.target+'.'};
+      reason:independent||paired?'Approved '+basket.legs.map(l=>l.side+' P'+l.number+' ₹'+l.amount).join(' + ')+'.':'Approved combined positions for P'+basket.target+'.'};
   } catch(error) {return reject(error.message);}
 }
-module.exports={independentPlan,historyPlan,validPlan,returnsFor,planPositions,expand};
+module.exports={layCount,independentPlan,historyPlan,validPlan,returnsFor,planPositions,expand};

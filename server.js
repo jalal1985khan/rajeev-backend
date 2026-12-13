@@ -308,7 +308,7 @@ function createApi(pool, { decisionLog = createDecisionLog() } = {}) {
         const { settings } = preferencesFor(account.id, saved);
         for (const key of limitFields) if (limits.payload && Object.hasOwn(limits.payload, key)) settings[key] = limits.payload[key];
         if(limits.payload?.riskControls) settings.riskControls=limits.payload.riskControls;
-        return send(200, { settings, recoveryControls:true, riskControlsSupported:true });
+        return send(200, { settings, recoveryControls:true, riskControlsSupported:true, fixedStakeSupported:true, pairedLaySupported:true });
       }
       const sessionAction = new Map([
         ['/v1/session', 'current'], ['/v1/session/start', 'start'], ['/v1/session/start-positions','start'], ['/v1/session/end', 'end'],
@@ -804,7 +804,7 @@ function createApi(pool, { decisionLog = createDecisionLog() } = {}) {
         if (url.pathname==='/v1/session/start-positions' && !batch.positions)
           return send(400,{error:'Missing position configuration.'});
         if (batch.positions!==undefined) {
-          const named=['history','independent'].includes(batch.positions);
+          const named=['history','independent'].includes(batch.positions) || require('./positions').layCount(batch.positions)>0;
           if(batch.positionProtocol!==1 || (!named && !require('./positions').validPlan(batch.positions)))
             return send(400,{error:'Invalid Back/Lay session configuration.'});
           limits.positions=named?batch.positions:{back:batch.positions.back,lay:batch.positions.lay};
