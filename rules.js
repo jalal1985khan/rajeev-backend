@@ -1,5 +1,6 @@
 'use strict';
 
+const {sizeStake}=require('./sizing');
 const {expand}=require('./positions');
 const {reconcile}=require('./diagnostics/reconciliation');
 const game = require('../lib/game');
@@ -19,14 +20,14 @@ function evaluate({ settings, limits, session, rounds, observation, request, now
   const startBalance = Number(session?.start_balance);
   const startedAt = new Date(session?.started_at).getTime();
   const balance = snapshot?.balance ?? Number(session?.balance);
-  const risk = { settings, limits, session, now, stake: settings.autoClickAmount };
-  trace?.(`Session · auto ${settings.autoClick ? 'on':'off'} · armed ${request.sessionArmed !== false} · strategy ${settings.autoClickSmartStreak?'streak':settings.autoClickNumber ?? 'auto'} · ₹${risk.stake} · ${session?.limits?.positions ? 'combinations':'single'} · ${rounds.length} history rows`);
+  const risk = { settings, limits, session, now, stake: Math.min(100,settings.autoClickAmount) };
+  trace?.(`Session · auto ${settings.autoClick ? 'on':'off'} · armed ${request.sessionArmed !== false} · strategy ${settings.autoClickSmartStreak?'streak':settings.autoClickNumber ?? 'auto'} · cap ₹${settings.autoClickAmount} · ${session?.limits?.positions ? 'combinations':'single'} · ${rounds.length} history rows`);
   trace?.(`Limits · budget ₹${limits.budget||0} · loss ₹${limits.lossLimit||0} · profit ₹${limits.profitTarget||0} · elapsed ${Number.isFinite(startedAt)?Math.floor((now-startedAt)/1000):'?'}s · limit ${limits.timeLimitMin||0} min (0 = off)`);
   trace?.('Loss check · '+(limits.riskControls?.afterSettlement?'after settlement':'before submission')+
     ' · automatic 2× target '+(limits.riskControls?.target2x===false?'off':'on'));
   if (settings.autoClick !== true) return skip('Auto-click is disabled.');
   if (request.sessionArmed === false) return skip('Auto-click was not enabled at session start.');
-  if (!Number.isFinite(risk.stake) || risk.stake <= 0) return skip('Invalid auto-click amount.');
+  if (!Number.isFinite(settings.autoClickAmount) || risk.stake <= 0) return skip('Invalid auto-click amount.');
   if (!session || session.ended_at || session.active === false || (strict && session.id !== request.sessionId)) {
     return skip('No matching active session.', 'session');
   }
@@ -90,20 +91,32 @@ function evaluate({ settings, limits, session, rounds, observation, request, now
       mode = 'prediction';
     }
     if (!game.isPlayer(number)) return skip('No valid target player.');
-    const check = evaluateBankrollLimits({ ...risk, balance, stake: amount });
+    const check = evaluateBankrollLimits({ ...risk, balance, stake: risk.stake });
     if (!check.allowed) return skip(check.reason, check.reached);
     decision = { shouldBet: true, mode, number, amount, side: 'back', minimumOdds: back[number],
       maximumOdds: null, targetBalance: check.targetBalance, reason: 'Approved by ' + mode + ' strategy.' };
   } else {
-    decision = decideAutoBet({ ...risk, balance, remaining, rounds, back, lay, trace });
+    decision = decideAutoBet({ ...risk, settings:{...settings,autoClickAmount:risk.stake}, balance, remaining, rounds, back, lay, trace });
   }
   if (!decision.shouldBet) return decision;
-  trace?.(`Base selection · ${decision.mode} · ${decision.side} P${decision.number} · ₹${decision.amount} · ${decision.reason}`);
+  trace?.(`Base selection · ${decision.mode} · ${decision.side} P${decision.number} ·  ${decision.reason}`);
   // Analytics can evaluate historical quotes. An order needs a current price on its own side.
   const livePrice = (decision.side === 'lay' ? lay : back)?.[decision.number];
   if (!validPrice(livePrice)) return skip('Selected side has no live odds.');
   if (decision.side === 'lay') decision.maximumOdds = livePrice;
   else decision.minimumOdds = livePrice;
+  if (!session.limits?.positions) {
+    const units=decision.side==='lay'?Math.max(1,livePrice-1):1;
+    const maximum=units===1?settings.autoClickAmount:Math.floor(settings.autoClickAmount/units);
+    try {
+      decision.amount=sizeStake({rounds,observation,settings,trace,now,boost:decision.amount/risk.stake},
+        [{number:decision.number,side:decision.side,price:livePrice}],maximum);
+    } catch(error) { return skip(error.message); }
+    for(const value of [Number(session.balance??startBalance),balance]) {
+      const check=evaluateBankrollLimits({...risk,balance:value,stake:decision.amount,side:decision.side,odds:livePrice});
+      if(!check.allowed) return skip(check.reason,check.reached);
+    }
+  }
   if (!strict) return decision;
 
   const sessionEnd = limits.timeLimitMin > 0 ? startedAt + limits.timeLimitMin * 60000 : Infinity;

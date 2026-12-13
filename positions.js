@@ -1,4 +1,5 @@
 'use strict';
+const {sizeStake}=require('./sizing');
 const {PLAYERS,isPlayer}=require('../lib/game');
 const {evaluateBankrollLimits,wilsonBounds,backEv,layEv}=require('../lib/edge');
 
@@ -24,7 +25,7 @@ function returnsFor(legs,fee=0) {
   }));
   return net;
 }
-function planPositions(target,plan,odds,cap,fee=0) {
+function planPositions(target,plan,odds,cap,fee=0,input) {
   if(!validPlan(plan)||!isPlayer(target)||!Number.isFinite(cap)||cap<1||cap>1e8)
     throw Error('Invalid position plan or round risk cap.');
   const lays=plan.lay==='others'?PLAYERS.filter(p=>p!==target):plan.lay;
@@ -38,7 +39,8 @@ function planPositions(target,plan,odds,cap,fee=0) {
     units+=leg.side==='lay'?Math.max(1,price-1):1;
   }
   // Reserve all liabilities without credit for any opposing winnings. Also cap total stake.
-  const amount=Math.floor(cap/units);
+  const maximum=Math.floor(cap/units);
+  const amount=input?sizeStake(input,legs,maximum,true):maximum;
   if(amount<1) throw Error('Round cap cannot cover every position.');
   for(const leg of legs) leg.amount=amount;
   const reserve=legs.reduce((sum,l)=>sum+Math.ceil(100*l.amount*(l.side==='lay'?Math.max(1,l.price-1):1)-1e-8),0)/100;
@@ -87,7 +89,7 @@ function expand(decision,input) {
     const snapshot=observation.snapshot;
     const fee=settings.historyCommissionPct??0;
     const selection=plan==='history'?historyPlan(input.rounds,snapshot.odds,fee,input.trace):{plan,target:decision.number};
-    const basket=planPositions(selection.target,selection.plan,snapshot.odds,settings.autoClickAmount,fee);
+    const basket=planPositions(selection.target,selection.plan,snapshot.odds,settings.autoClickAmount,fee,input);
     if(input.trace) {
       for(const l of basket.legs) input.trace(`Planned · ${l.side} P${l.number} ₹${l.amount} @ ${l.price} · liability ₹${(l.amount*(l.side==='lay'?l.price-1:1)).toFixed(2)}`);
       input.trace(`Reserve ₹${basket.reserve} / ₹${settings.autoClickAmount} cap · worst loss with all filled ₹${basket.worstLoss} · fee ${fee}%`);
