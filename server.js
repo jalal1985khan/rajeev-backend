@@ -48,6 +48,11 @@ const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const validRound = row => row && game.isPlayer(row.n) &&
   Number.isSafeInteger(row.t) && row.t >= 0 && row.t <= 8640000000000000;
 const limitFields = ['budget', 'lossLimit', 'profitTarget', 'timeLimitMin'];
+function savedLimitFields(settings) {
+  const fields=Object.fromEntries(limitFields.map(key=>[key,settings[key]??0]));
+  if (settings.riskControls) fields.riskControls=settings.riskControls;
+  return fields;
+}
 const breaksHistory = row => row.gap || (row.round && row.quote?.round && row.round !== row.quote.round);
 
 function roundPredictions(item) {
@@ -148,6 +153,8 @@ async function readDecisionState(pool, accountId, deviceId) {
     const limits = Object.fromEntries(limitFields.map(key =>
       [key, session?.limits?.[key] ?? limitsRow?.payload?.[key] ?? 0]));
 
+    // Limits are frozen at session start. Later preference edits apply to the next session.
+    limits.riskControls=session?.limits?.riskControls ?? {};
     const { rows: roundRows } = await db.query(
       `SELECT device_id, payload FROM monitor_rounds
        WHERE account_id=$1 AND ($2::uuid IS NULL OR device_id = $2)
@@ -300,7 +307,8 @@ function createApi(pool, { decisionLog = createDecisionLog() } = {}) {
         const { rows: [limits] } = await pool.query(`SELECT ${readLimitsSql} AS payload`, [account.id]);
         const { settings } = preferencesFor(account.id, saved);
         for (const key of limitFields) if (limits.payload && Object.hasOwn(limits.payload, key)) settings[key] = limits.payload[key];
-        return send(200, { settings });
+        if(limits.payload?.riskControls) settings.riskControls=limits.payload.riskControls;
+        return send(200, { settings, recoveryControls:true, riskControlsSupported:true });
       }
       const sessionAction = new Map([
         ['/v1/session', 'current'], ['/v1/session/start', 'start'], ['/v1/session/start-positions','start'], ['/v1/session/end', 'end'],
@@ -324,7 +332,7 @@ function createApi(pool, { decisionLog = createDecisionLog() } = {}) {
         );
         const payload = rows[0]?.payload;
         return send(200, { limits: payload
-          ? Object.fromEntries(limitFields.map(key => [key, payload[key] ?? 0])) : null });
+          ? savedLimitFields(payload) : null });
       }
       if (url.pathname === '/v1/history/research' && req.method === 'GET') {
         const deviceId = url.searchParams.get('deviceId');
@@ -469,6 +477,7 @@ function createApi(pool, { decisionLog = createDecisionLog() } = {}) {
           return send(400, { error: 'Balance must be a finite number >= 0.' });
         }
 
+        const report = body.calculations === true ? require('./diagnostics/calculations').calculations() : null;
         let state;
         const finish = result => {
           try {
@@ -477,7 +486,7 @@ function createApi(pool, { decisionLog = createDecisionLog() } = {}) {
             // Logging failure must never turn a committed claim into a failed request.
             console.error('Decision diagnostics unavailable');
           }
-          return send(200, result);
+          return send(200, report ? {...result, calculations:report.finish(result)} : result);
         };
         const expired = await pool.query(expireSessionSql, [account.id]);
         if (expired.rowCount) return finish({ shouldBet: false, stopReason: 'time', reason: 'Session time limit reached.' });
@@ -491,7 +500,12 @@ function createApi(pool, { decisionLog = createDecisionLog() } = {}) {
           const problem=await require('./diagnostics/combination').outstanding(pool,account.id,deviceId,body);
           if(problem) return finish(typeof problem==='string'?{shouldBet:false,reason:problem}:problem);
         }
-        const decision = decidePlay({ ...state, request: body, now: Date.now() });
+        const decision = decidePlay({ ...state, request: body, now: Date.now(), trace:report?.trace });
+        if (body.execute === true && decision.lossAt === null && Number.isSafeInteger(state.settings.recoveryResetAt)) {
+          // A delayed poll cannot clear a newer reset.
+          await pool.query(`UPDATE monitor_preferences SET payload=payload-'recoveryResetAt'
+            WHERE account_id=$1 AND payload->>'recoveryResetAt'=$2`,[account.id,String(state.settings.recoveryResetAt)]);
+        }
         if(body.execute===true && decision.settledRound && body.receipt?.basket) {
           await pool.query(`UPDATE monitor_play_claims SET instruction=instruction||jsonb_build_object('settlement',$4::jsonb)
             WHERE account_id=$1 AND round_id=$2 AND device_id=$3 AND instruction ? 'basket'`,
@@ -648,6 +662,7 @@ function createApi(pool, { decisionLog = createDecisionLog() } = {}) {
           round: typeof snapshot.round === 'string' && /^[a-z0-9_-]{5,40}$/i.test(snapshot.round) ? snapshot.round : null,
           balance: Number.isFinite(snapshot.balance) && snapshot.balance >= 0 ? snapshot.balance : null,
           timer: Number.isFinite(snapshot.timer) && snapshot.timer >= 0 && snapshot.timer <= 30 ? snapshot.timer : null,
+          ...(snapshot.ridersCard32===true ? {ridersCard32:true} : {}),
           marketClosed: snapshot.marketClosed === true,
           disconnected: snapshot.disconnected === true,
         };
@@ -785,7 +800,7 @@ function createApi(pool, { decisionLog = createDecisionLog() } = {}) {
         const { rows: [saved] } = await pool.query(`SELECT ${readLimitsSql} AS payload`, [account.id]);
         const checked = game.checkSettings(saved?.payload || {});
         if (!checked.ok) return send(409, { error: 'Save valid session limits first.' });
-        const limits = Object.fromEntries(limitFields.map(key => [key, checked.settings[key]]));
+        const limits = savedLimitFields(checked.settings);
         if (url.pathname==='/v1/session/start-positions' && !batch.positions)
           return send(400,{error:'Missing position configuration.'});
         if (batch.positions!==undefined) {
@@ -815,10 +830,18 @@ function createApi(pool, { decisionLog = createDecisionLog() } = {}) {
         }
         const checked = game.checkSettings(batch);
         if (!checked.ok) return send(400, { error: checked.error });
-        const limits = Object.fromEntries(limitFields.map(key => [key, checked.settings[key]]));
+        const limits = savedLimitFields(checked.settings);
         if (preferences) {
           const settings = { ...checked.settings };
+          if (batch.resetRecovery === true) {
+            if (!settings.autoClickPauseAfterLoss) return send(400,{error:'Enable pause after loss before resetting.'});
+            settings.recoveryResetAt = Date.now();
+            settings.autoClickWaitingForPrediction = false;
+          } else if (!settings.autoClickPauseAfterLoss) {
+            settings.recoveryResetAt = null;
+          }
           for (const key of limitFields) delete settings[key];
+          delete settings.riskControls;
           await pool.query(
             `WITH updated AS (
                INSERT INTO monitor_preferences (account_id, payload) VALUES ($1, $2::jsonb)

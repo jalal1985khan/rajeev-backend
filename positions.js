@@ -48,7 +48,7 @@ function planPositions(target,plan,odds,cap,fee=0) {
 }
 // History mode uses only completed, unambiguous observations. Treat an
 // insufficient or conflicting sample as a reason to wait, never a forced Lay.
-function historyPlan(rounds,odds,fee) {
+function historyPlan(rounds,odds,fee,trace) {
   const seen=new Set(), counts=new Map(PLAYERS.map(n=>[n,0]));
   let n=0;
   for(const row of rounds) {
@@ -58,6 +58,7 @@ function historyPlan(rounds,odds,fee) {
     if(seen.has(key)) throw Error('Duplicate round in combination history.');
     seen.add(key); n++; counts.set(row.n,counts.get(row.n)+1);
   }
+  trace?.(`Combination sample · ${n} of ${rounds.length} rows attributed · need 100 unique rounds`);
   if(n<100) throw Error('Waiting for 100 attributed results for combination history.');
   const ranks=PLAYERS.map(number=>{
     const {low,high,rate}=wilsonBounds(counts.get(number),n);
@@ -65,6 +66,10 @@ function historyPlan(rounds,odds,fee) {
       lay:layEv(high,odds.lay?.[number],fee/100)};
   }).sort((a,b)=>b.rate-a.rate);
   const target=ranks[0].number;
+  if(trace) for(const r of ranks) {
+    const back=r.number===target, ev=back?r.back:r.lay;
+    trace(`Combination · ${back?'Back':'Lay'} P${r.number} · ${counts.get(r.number)}/${n} · ${back?'lower':'upper'} Wilson EV ${ev==null?'unavailable':(ev*100).toFixed(3)+'%'} · ${ev>0?'included':'excluded, requires EV > 0'}`);
+  }
   const plan={back:ranks[0].back>0,lay:ranks.slice(1).filter(r=>r.lay>0)
     .sort((a,b)=>b.lay-a.lay).map(r=>r.number)};
   if(!plan.back&&!plan.lay.length) throw Error('No combination meets the historical price checks.');
@@ -81,8 +86,13 @@ function expand(decision,input) {
   try {
     const snapshot=observation.snapshot;
     const fee=settings.historyCommissionPct??0;
-    const selection=plan==='history'?historyPlan(input.rounds,snapshot.odds,fee):{plan,target:decision.number};
+    const selection=plan==='history'?historyPlan(input.rounds,snapshot.odds,fee,input.trace):{plan,target:decision.number};
     const basket=planPositions(selection.target,selection.plan,snapshot.odds,settings.autoClickAmount,fee);
+    if(input.trace) {
+      for(const l of basket.legs) input.trace(`Planned · ${l.side} P${l.number} ₹${l.amount} @ ${l.price} · liability ₹${(l.amount*(l.side==='lay'?l.price-1:1)).toFixed(2)}`);
+      input.trace(`Reserve ₹${basket.reserve} / ₹${settings.autoClickAmount} cap · worst loss with all filled ₹${basket.worstLoss} · fee ${fee}%`);
+      input.trace('Projected net by winner · '+Object.entries(basket.net).map(([n,v])=>'P'+n+' ₹'+v).join(' · '));
+    }
     if(selection.sample) basket.sample=selection.sample;
     for(const balance of [snapshot.balance,Number(session.balance??session.start_balance)]) {
       if(!Number.isFinite(balance)) return reject('Missing balance for combined exposure.');

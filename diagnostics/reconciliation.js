@@ -16,7 +16,9 @@ function reconcile(pending,rounds,now,evidence) {
     if (!pending.marketRound || matches.length !== 1 || row.gap ||
         (row.round && row.round !== pending.marketRound) || !game.isPlayer(row.n) ||
         !game.isPlayer(pending.number) || !['back', 'lay'].includes(pending.side)) {
-      return { ...skip('Previous bet could not be matched. Check My Bet.'), reviewReceipt: true };
+      const reason = !matches.length ? (later.some(r=>r.gap) ? 'Capture gap without a matching market' : 'No matching market quote')
+        : matches.length>1 ? 'Multiple results for one market' : row.gap ? 'Result has a capture gap' : 'Receipt and result disagree';
+      return { ...skip(reason+'. Check My Bet.'), reviewReceipt: true };
     }
 
     if (evidence && (evidence.conflict || (evidence.winner && evidence.winner!==row.n))) {

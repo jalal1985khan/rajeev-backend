@@ -12,7 +12,7 @@ const validPrice = value => Number.isFinite(value) && value > 1 && value < 1000;
 // A decision is a function of one account's persisted state and a single clock reading.
 // Request fields identify that state or report execution problems. They never supply prices,
 // preferences, spending limits or a replacement session.
-function evaluate({ settings, limits, session, rounds, observation, request, now }) {
+function evaluate({ settings, limits, session, rounds, observation, request, now, trace }) {
   const strict = request.execute === true || request.sessionId !== undefined || request.observedAt !== undefined;
   const snapshot = observation?.snapshot;
   const observedAt = Number(observation?.observed_at);
@@ -20,6 +20,10 @@ function evaluate({ settings, limits, session, rounds, observation, request, now
   const startedAt = new Date(session?.started_at).getTime();
   const balance = snapshot?.balance ?? Number(session?.balance);
   const risk = { settings, limits, session, now, stake: settings.autoClickAmount };
+  trace?.(`Session · auto ${settings.autoClick ? 'on':'off'} · armed ${request.sessionArmed !== false} · strategy ${settings.autoClickSmartStreak?'streak':settings.autoClickNumber ?? 'auto'} · ₹${risk.stake} · ${session?.limits?.positions ? 'combinations':'single'} · ${rounds.length} history rows`);
+  trace?.(`Limits · budget ₹${limits.budget||0} · loss ₹${limits.lossLimit||0} · profit ₹${limits.profitTarget||0} · elapsed ${Number.isFinite(startedAt)?Math.floor((now-startedAt)/1000):'?'}s · limit ${limits.timeLimitMin||0} min (0 = off)`);
+  trace?.('Loss check · '+(limits.riskControls?.afterSettlement?'after settlement':'before submission')+
+    ' · automatic 2× target '+(limits.riskControls?.target2x===false?'off':'on'));
   if (settings.autoClick !== true) return skip('Auto-click is disabled.');
   if (request.sessionArmed === false) return skip('Auto-click was not enabled at session start.');
   if (!Number.isFinite(risk.stake) || risk.stake <= 0) return skip('Invalid auto-click amount.');
@@ -34,13 +38,15 @@ function evaluate({ settings, limits, session, rounds, observation, request, now
   // A fresh quote cannot undo a stop already reached by the session balance endpoint.
   for (const value of [Number(session.balance ?? startBalance), balance]) {
     const check = evaluateBankrollLimits({ ...risk, balance: value });
+    trace?.(`Bankroll · ₹${value} − ₹${startBalance} = ₹${(value-startBalance).toFixed(2)} · loss room ₹${check.remainingLossBudget??'unlimited'} · 2× target ₹${check.targetBalance??'—'} · ${check.allowed?'pass':check.reason}`);
     if (!check.allowed) return { ...skip(check.reason, check.reached), targetBalance: check.targetBalance };
   }
   if (settings.autoClickReceiptHold || request.receiptHold) return skip('Check My Bet before resuming auto-click.');
   if (request.pendingBet) return skip('Waiting for the previous bet result.');
   if (settings.autoClickPauseAfterLoss && (settings.autoClickWaitingForPrediction || request.waitingForPrediction)) {
-    return skip('Paused after loss until two predictions match.');
+    return skip('Paused after loss. Required prediction hits: ' + (settings.autoClickRecoveryTarget ?? 2) + '.');
   }
+  trace?.(`Market · ${snapshot?.disconnected?'disconnected':snapshot?.marketClosed?'closed':snapshot?'no closure reported':'missing'} · gap ${!!(request.resultGap||observation?.result_gap||snapshot?.resultGapPending)} · age ${Number.isFinite(observedAt)?now-observedAt:'?'} ms / 3000 ms · clock ${snapshot?.timer??'?'}s · window >${cutoff}s to 25s`);
   if (request.resultGap || observation?.result_gap || snapshot?.resultGapPending) return skip('Waiting for continuous round results.');
   if (!snapshot || !Number.isSafeInteger(observedAt) || now < observedAt || now - observedAt >= 3000) {
     return { ...skip('Missing or stale browser observation.'), edge: { edgeType: 'none' } };
@@ -61,6 +67,7 @@ function evaluate({ settings, limits, session, rounds, observation, request, now
   }
   if (strict && (!Array.isArray(snapshot.results) || snapshot.results.length < 5)) return skip('Missing result strip.');
   const { back, lay } = snapshot.odds || snapshot;
+  trace?.('Quotes · Back / Lay · '+game.PLAYERS.map(n=>'P'+n+' '+(back?.[n]??'—')+' / '+(lay?.[n]??'—')).join(' · '));
   if (!game.PLAYERS.every(n => validPrice(back?.[n])) ||
       (lay != null && !game.PLAYERS.every(n => validPrice(lay[n])))) return skip('Missing or invalid market odds.');
 
@@ -73,6 +80,7 @@ function evaluate({ settings, limits, session, rounds, observation, request, now
       const step = game.smartStreakStep(history, amount, {
         trigger: settings.autoClickSmartStreakTrigger, mult: settings.autoClickSmartStreakMult,
       });
+      trace?.(`Streak · trigger ${settings.autoClickSmartStreakTrigger} · multiplier ${settings.autoClickSmartStreakMult} · recent ${history.slice(-8).join(', ')} · ${step?.action??'waiting'}`);
       if (!step || step.action !== 'bet') return skip(step?.reason || 'Waiting for streak history.');
       ({ number, amount } = step);
       mode = 'streak';
@@ -87,9 +95,10 @@ function evaluate({ settings, limits, session, rounds, observation, request, now
     decision = { shouldBet: true, mode, number, amount, side: 'back', minimumOdds: back[number],
       maximumOdds: null, targetBalance: check.targetBalance, reason: 'Approved by ' + mode + ' strategy.' };
   } else {
-    decision = decideAutoBet({ ...risk, balance, remaining, rounds, back, lay });
+    decision = decideAutoBet({ ...risk, balance, remaining, rounds, back, lay, trace });
   }
   if (!decision.shouldBet) return decision;
+  trace?.(`Base selection · ${decision.mode} · ${decision.side} P${decision.number} · ₹${decision.amount} · ${decision.reason}`);
   // Analytics can evaluate historical quotes. An order needs a current price on its own side.
   const livePrice = (decision.side === 'lay' ? lay : back)?.[decision.number];
   if (!validPrice(livePrice)) return skip('Selected side has no live odds.');
@@ -99,6 +108,7 @@ function evaluate({ settings, limits, session, rounds, observation, request, now
 
   const sessionEnd = limits.timeLimitMin > 0 ? startedAt + limits.timeLimitMin * 60000 : Infinity;
   const expiresAt = Math.min(observedAt + 3000, observedAt + (remaining - cutoff) * 1000, sessionEnd);
+  trace?.(`Timing · approval valid for ${expiresAt-now} ms at evaluation, limited by quote age, cutoff and session end`);
   return { ...decision, sessionId: session.id, round: snapshot.round, observedAt, expiresAt, cutoff };
 }
 
@@ -107,7 +117,10 @@ function evaluate({ settings, limits, session, rounds, observation, request, now
 function decidePlay(input) {
   const { rounds, settings, request } = input;
   const pending = request.receipt;
+  const target = settings.autoClickRecoveryTarget ?? 2;
   let lossAt = request.lossAt;
+  const reset = settings.recoveryResetAt;
+  if (Number.isSafeInteger(reset) && (!Number.isSafeInteger(lossAt) || reset > lossAt)) lossAt = reset;
   // Preserve recovery even if the desktop lost the acknowledgment or restarted.
   for (const review of [settings.receiptReview, settings.desktopReview]) {
     if (review?.outcome === 'lost' && Number.isSafeInteger(review.at) &&
@@ -117,6 +130,7 @@ function decidePlay(input) {
   if (pending) {
     const evidence=input.observation?.visual?.find(x=>x.round===pending.marketRound);
     const result = reconcile(pending,rounds,input.now,evidence);
+    input.trace?.(`Recovery · round ${pending.marketRound} · ${result.settledRound?'winner P'+result.row.n+' · '+(result.lost?'loss':'no loss')+(result.net==null?'':' · net ₹'+result.net):result.reason}`);
     if (!result.settledRound) return result;
     const {lost,row,settledRound}=result;
     updates.settledRound=settledRound;
@@ -125,17 +139,25 @@ function decidePlay(input) {
   if (Number.isSafeInteger(lossAt)) {
     let hits = 0;
     if (settings.autoClickPauseAfterLoss) {
-      for (let i = 1; i < rounds.length && hits < 2; i++) {
+      if (!Number.isInteger(target) || target < 1 || target > 100) return skip('Invalid prediction hit requirement.');
+      for (let i = 1; i < rounds.length && hits < target; i++) {
         const row = rounds[i];
-        if (row.t <= lossAt || row.gap) continue;
+        if (!Number.isFinite(row.t) || row.t <= lossAt || row.t > input.now || row.gap) continue;
         const signal = game.autoPrediction(rounds.slice(0, i).map(r => r.n));
         if (signal.number === row.n) hits++;
       }
-      if (hits < 2) return { ...updates, ...skip('Paused after loss. Prediction hits: ' + hits + '/2.'), lossAt };
+      updates.recovery = {hits,target};
+      input.trace?.('Recovery · prediction hits since '+(lossAt===reset?'reset':'loss')+' '+hits+'/'+target);
+      if (hits < target) return { ...updates, ...skip('Paused after loss. Prediction hits: ' + hits + '/' + target + '.'), lossAt };
     }
     updates.lossAt = null;
+    // A completed, timestamped recovery supersedes a stale client waiting flag.
+    if (Number.isSafeInteger(reset)) input = {...input,request:{...request,waitingForPrediction:false}};
   }
-  return { ...updates, ...expand(evaluate(input),input) };
+  const base = evaluate(input);
+  if (!base.shouldBet && input.session?.limits?.positions)
+    input.trace?.('Combinations · not evaluated because the base decision blocked play');
+  return { ...updates, ...expand(base,input) };
 }
 
 function sessionStop(session, balance, now) {
