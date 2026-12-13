@@ -194,9 +194,10 @@ async function readDecisionState(pool, accountId, deviceId) {
   }
 }
 
-function createApi(pool, { decisionLog = createDecisionLog() } = {}) {
+function createApi(pool, { decisionLog = createDecisionLog(), jevShadow = process.env.V32_JEV_SHADOW === '1' } = {}) {
+  const shadow=jevShadow ? require('./intelligence/jev/shadow').createShadow() : null;
   const auth = createAuth(pool);
-  return http.createServer(async (req, res) => {
+  const api=http.createServer(async (req, res) => {
     const send = (status, data) => res.writeHead(status, {
       'Content-Type': 'application/json', 'Cache-Control': 'no-store',
     }).end(JSON.stringify(data));
@@ -444,6 +445,11 @@ function createApi(pool, { decisionLog = createDecisionLog() } = {}) {
           visual.compare(item,[],Date.now()):item);
         return send(200,{results});
       }
+      if (shadow && req.method==='GET' && url.pathname==='/v1/history/jev') {
+        const deviceId=url.searchParams.get('deviceId');
+        if(!uuid.test(deviceId||''))return send(400,{error:'Specify a device UUID.'});
+        return send(200,shadow.read(account.id,deviceId));
+      }
       if (url.pathname === '/v1/auto-click/lifecycle' && req.method==='GET') {
         const deviceId=url.searchParams.get('deviceId');
         if(!deviceId||!uuid.test(deviceId)) return send(400,{error:'Specify a device UUID.'});
@@ -485,6 +491,12 @@ function createApi(pool, { decisionLog = createDecisionLog() } = {}) {
           } catch {
             // Logging failure must never turn a committed claim into a failed request.
             console.error('Decision diagnostics unavailable');
+          }
+          if(shadow && state && body.execute===true){
+            res.once('finish',()=>setImmediate(()=>{
+              try{shadow.observe(account.id,body,state,result);}
+              catch{console.error('JEV shadow sample unavailable');}
+            }));
           }
           return send(200, report ? {...result, calculations:report.finish(result)} : result);
         };
@@ -905,6 +917,8 @@ function createApi(pool, { decisionLog = createDecisionLog() } = {}) {
       if (!res.headersSent) send(500, { error: 'Backend request failed.' });
     }
   });
+  if(shadow)api.once('close',()=>shadow.close());
+  return api;
 }
 
 async function main() {
