@@ -804,9 +804,10 @@ function createApi(pool, { decisionLog = createDecisionLog() } = {}) {
         if (url.pathname==='/v1/session/start-positions' && !batch.positions)
           return send(400,{error:'Missing position configuration.'});
         if (batch.positions!==undefined) {
-          if(batch.positionProtocol!==1 || (batch.positions!=='history' && !require('./positions').validPlan(batch.positions)))
+          const named=['history','independent'].includes(batch.positions);
+          if(batch.positionProtocol!==1 || (!named && !require('./positions').validPlan(batch.positions)))
             return send(400,{error:'Invalid Back/Lay session configuration.'});
-          limits.positions=batch.positions==='history'?'history':{back:batch.positions.back,lay:batch.positions.lay};
+          limits.positions=named?batch.positions:{back:batch.positions.back,lay:batch.positions.lay};
         }
         await pool.query(expireSessionSql, [account.id]);
         const { rows } = await pool.query(

@@ -2,11 +2,7 @@
 const {isPlayer}=require('../lib/game');
 const {wilsonBounds,backEv,layEv}=require('../lib/edge');
 
-// Size only after selection. Never increase a stake to recover a prior loss.
-function sizeStake(input, legs, maximum, combined=false) {
-  const {rounds,observation,settings,trace,now}=input;
-  const minimum=combined?100:Math.min(100,settings.autoClickAmount);
-  if(maximum<minimum) throw Error('Round cap cannot cover ₹100 per bet including Lay liability.');
+function attributedWinners({rounds,observation,now}) {
   const sample=new Map();
   for(const row of rounds) {
     const id=row.round||row.quote?.round;
@@ -16,7 +12,15 @@ function sizeStake(input, legs, maximum, combined=false) {
     // Exclude ambiguous and repeated round IDs entirely.
     sample.set(id,sample.has(id)?null:row.n);
   }
-  const winners=[...sample.values()].filter(isPlayer);
+  return [...sample.values()].filter(isPlayer);
+}
+
+// Size only after selection. Never increase a stake to recover a prior loss.
+function sizeStake(input, legs, maximum, combined=false) {
+  const {settings,trace}=input;
+  const minimum=combined?100:Math.min(100,settings.autoClickAmount);
+  if(maximum<minimum) throw Error('Round cap cannot cover ₹100 per bet including Lay liability.');
+  const winners=attributedWinners(input);
   const fee=(settings.historyCommissionPct??0)/100;
   let fraction=1;
   for(const {number,side,price} of legs) {
@@ -36,4 +40,4 @@ function sizeStake(input, legs, maximum, combined=false) {
   trace?.(`Automatic stake · ${winners.length<100?'under 100 results, minimum':'weakest EV × 2, capped at 100%'} · ${(fraction*100).toFixed(1)}% of ₹${minimum}–₹${maximum} range · ₹${amount} each · round cap ₹${settings.autoClickAmount}`);
   return amount;
 }
-module.exports={sizeStake};
+module.exports={sizeStake,attributedWinners};

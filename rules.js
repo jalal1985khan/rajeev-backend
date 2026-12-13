@@ -1,7 +1,7 @@
 'use strict';
 
 const {sizeStake}=require('./sizing');
-const {expand}=require('./positions');
+const {expand,independentPlan}=require('./positions');
 const {reconcile}=require('./diagnostics/reconciliation');
 const game = require('../lib/game');
 const { decideAutoBet, evaluateBankrollLimits } = require('../lib/edge');
@@ -72,9 +72,46 @@ function evaluate({ settings, limits, session, rounds, observation, request, now
   if (!game.PLAYERS.every(n => validPrice(back?.[n])) ||
       (lay != null && !game.PLAYERS.every(n => validPrice(lay[n])))) return skip('Missing or invalid market odds.');
 
+  const independent=session.limits?.positions==='independent';
+  let decision=selectStrategy({settings,risk,rounds,balance,remaining,back,lay,trace,independent});
+  if (independent) {
+    if (decision.stopReason) return decision;
+    try {
+      const selection=independentPlan(decision,{rounds,observation,settings,trace,now});
+      decision={shouldBet:true,selection};
+    } catch(error) {return skip(error.message);}
+  } else {
+    if (!decision.shouldBet) return decision;
+    trace?.(`Base selection · ${decision.mode} · ${decision.side} P${decision.number} ·  ${decision.reason}`);
+    // Analytics can evaluate historical quotes. An order needs a current price on its own side.
+    const livePrice = (decision.side === 'lay' ? lay : back)?.[decision.number];
+    if (!validPrice(livePrice)) return skip('Selected side has no live odds.');
+    if (decision.side === 'lay') decision.maximumOdds = livePrice;
+    else decision.minimumOdds = livePrice;
+    if (!session.limits?.positions) {
+      const units=decision.side==='lay'?Math.max(1,livePrice-1):1;
+      const maximum=units===1?settings.autoClickAmount:Math.floor(settings.autoClickAmount/units);
+      try {
+        decision.amount=sizeStake({rounds,observation,settings,trace,now,boost:decision.amount/risk.stake},
+          [{number:decision.number,side:decision.side,price:livePrice}],maximum);
+      } catch(error) { return skip(error.message); }
+      for(const value of [Number(session.balance??startBalance),balance]) {
+        const check=evaluateBankrollLimits({...risk,balance:value,stake:decision.amount,side:decision.side,odds:livePrice});
+        if(!check.allowed) return skip(check.reason,check.reached);
+      }
+    }
+  }
+  if (!strict) return decision;
+
+  const sessionEnd = limits.timeLimitMin > 0 ? startedAt + limits.timeLimitMin * 60000 : Infinity;
+  const expiresAt = Math.min(observedAt + 3000, observedAt + (remaining - cutoff) * 1000, sessionEnd);
+  trace?.(`Timing · approval valid for ${expiresAt-now} ms at evaluation, limited by quote age, cutoff and session end`);
+  return { ...decision, sessionId: session.id, round: snapshot.round, observedAt, expiresAt, cutoff };
+}
+
+function selectStrategy({settings,risk,rounds,balance,remaining,back,lay,trace,independent}) {
   const pick = String(settings.autoClickNumber ?? 'auto');
   const history = rounds.map(row => row.n);
-  let decision;
   if (settings.autoClickSmartStreak || pick !== 'auto') {
     let number = Number(pick), amount = risk.stake, mode = 'fixed';
     if (settings.autoClickSmartStreak) {
@@ -93,36 +130,11 @@ function evaluate({ settings, limits, session, rounds, observation, request, now
     if (!game.isPlayer(number)) return skip('No valid target player.');
     const check = evaluateBankrollLimits({ ...risk, balance, stake: risk.stake });
     if (!check.allowed) return skip(check.reason, check.reached);
-    decision = { shouldBet: true, mode, number, amount, side: 'back', minimumOdds: back[number],
+    return { shouldBet: true, mode, number, amount, side: 'back', minimumOdds: back[number],
       maximumOdds: null, targetBalance: check.targetBalance, reason: 'Approved by ' + mode + ' strategy.' };
   } else {
-    decision = decideAutoBet({ ...risk, settings:{...settings,autoClickAmount:risk.stake}, balance, remaining, rounds, back, lay, trace });
+    return decideAutoBet({ ...risk, settings:{...settings,autoClickAmount:risk.stake}, balance, remaining, rounds, back, lay, backOnly:independent, trace });
   }
-  if (!decision.shouldBet) return decision;
-  trace?.(`Base selection · ${decision.mode} · ${decision.side} P${decision.number} ·  ${decision.reason}`);
-  // Analytics can evaluate historical quotes. An order needs a current price on its own side.
-  const livePrice = (decision.side === 'lay' ? lay : back)?.[decision.number];
-  if (!validPrice(livePrice)) return skip('Selected side has no live odds.');
-  if (decision.side === 'lay') decision.maximumOdds = livePrice;
-  else decision.minimumOdds = livePrice;
-  if (!session.limits?.positions) {
-    const units=decision.side==='lay'?Math.max(1,livePrice-1):1;
-    const maximum=units===1?settings.autoClickAmount:Math.floor(settings.autoClickAmount/units);
-    try {
-      decision.amount=sizeStake({rounds,observation,settings,trace,now,boost:decision.amount/risk.stake},
-        [{number:decision.number,side:decision.side,price:livePrice}],maximum);
-    } catch(error) { return skip(error.message); }
-    for(const value of [Number(session.balance??startBalance),balance]) {
-      const check=evaluateBankrollLimits({...risk,balance:value,stake:decision.amount,side:decision.side,odds:livePrice});
-      if(!check.allowed) return skip(check.reason,check.reached);
-    }
-  }
-  if (!strict) return decision;
-
-  const sessionEnd = limits.timeLimitMin > 0 ? startedAt + limits.timeLimitMin * 60000 : Infinity;
-  const expiresAt = Math.min(observedAt + 3000, observedAt + (remaining - cutoff) * 1000, sessionEnd);
-  trace?.(`Timing · approval valid for ${expiresAt-now} ms at evaluation, limited by quote age, cutoff and session end`);
-  return { ...decision, sessionId: session.id, round: snapshot.round, observedAt, expiresAt, cutoff };
 }
 
 // The client journals the receipt across restarts. Only a matching market in the

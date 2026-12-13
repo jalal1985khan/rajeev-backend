@@ -1,5 +1,5 @@
 'use strict';
-const {sizeStake}=require('./sizing');
+const {sizeStake,attributedWinners}=require('./sizing');
 const {PLAYERS,isPlayer}=require('../lib/game');
 const {evaluateBankrollLimits,wilsonBounds,backEv,layEv}=require('../lib/edge');
 
@@ -77,18 +77,51 @@ function historyPlan(rounds,odds,fee,trace) {
   if(!plan.back&&!plan.lay.length) throw Error('No combination meets the historical price checks.');
   return {plan,target,sample:n};
 }
+// Separate session opt-in. Only strategy-level waits can reach this point.
+// Never infer a Lay opportunity from a Back rejection or a previous loss.
+function independentPlan(base,input) {
+  const {settings,observation,trace}=input;
+  const odds=observation.snapshot.odds;
+  if(!odds?.lay) throw Error('Independent Lay requires live Lay prices.');
+  const fee=settings.historyCommissionPct;
+  if(!Number.isFinite(fee)||fee<0||fee>100)
+    throw Error('Set the exchange fee or select No fee for Independent Lay.');
+  const winners=attributedWinners(input);
+  const n=winners.length;
+  if(n<100) throw Error('Independent Lay needs 100 unique completed rounds. Available: '+n+'.');
+  const pick=base.shouldBet && base.side==='back'?base.number:null;
+  trace?.('Independent Lay · Back strategy · '+base.reason);
+  const scores=PLAYERS.map(number=>{
+    const wins=winners.filter(w=>w===number).length;
+    const {low,high}=wilsonBounds(wins,n);
+    const back=backEv(low,odds.back[number],fee/100);
+    const lay=layEv(high,odds.lay[number],fee/100);
+    trace?.(`Independent · P${number} · ${wins}/${n} wins · Lay @ ${odds.lay[number]} EV ${(100*lay).toFixed(2)}%`+
+      (number===pick?` · Back EV ${(100*back).toFixed(2)}%`:''));
+    return {number,wins,back,lay};
+  });
+  const back=scores.some(s=>s.number===pick && s.back>0);
+  const best=scores.filter(s=>s.lay>0 && !(back && s.number===pick))
+    .sort((a,b)=>b.lay-a.lay || a.number-b.number)[0];
+  if(!back&&!best) throw Error('No eligible Back or Lay has positive conservative return after fees.');
+  // The basket protocol reserves target for a non-laid player even in Lay-only mode.
+  const target=back?pick:scores.filter(s=>s.number!==best.number).sort((a,b)=>b.wins-a.wins)[0].number;
+  return {target,sample:n,plan:{back,lay:best?[best.number]:[]}};
+}
+
 function expand(decision,input) {
   const {session,settings,request,observation,limits,now}=input;
   const plan=session?.limits?.positions;
   if(!plan||!decision.shouldBet) return decision;
   const reject=reason=>({shouldBet:false,reason});
   if(request.execute && request.positionProtocol!==1) return reject('This session requires a combination-capable desktop.');
-  if(plan!=='history' && decision.side!=='back') return reject('No Back prediction for this combination.');
-  if(settings.autoClickSmartStreak) return reject('Combination mode requires a fixed round risk cap.');
+  const independent=plan==='independent';
+  if(!independent && plan!=='history' && decision.side!=='back') return reject('No Back prediction for this combination.');
+  if(!independent && settings.autoClickSmartStreak) return reject('Combination mode requires a fixed round risk cap.');
   try {
     const snapshot=observation.snapshot;
     const fee=settings.historyCommissionPct??0;
-    const selection=plan==='history'?historyPlan(input.rounds,snapshot.odds,fee,input.trace):{plan,target:decision.number};
+    const selection=independent?decision.selection:plan==='history'?historyPlan(input.rounds,snapshot.odds,fee,input.trace):{plan,target:decision.number};
     const basket=planPositions(selection.target,selection.plan,snapshot.odds,settings.autoClickAmount,fee,input);
     if(input.trace) {
       for(const l of basket.legs) input.trace(`Planned · ${l.side} P${l.number} ₹${l.amount} @ ${l.price} · liability ₹${(l.amount*(l.side==='lay'?l.price-1:1)).toFixed(2)}`);
@@ -103,7 +136,7 @@ function expand(decision,input) {
     }
     return {shouldBet:true,mode:'positions',basket,round:decision.round,sessionId:decision.sessionId,
       observedAt:decision.observedAt,cutoff:decision.cutoff,expiresAt:decision.expiresAt,
-      reason:'Approved combined positions for P'+basket.target+'.'};
+      reason:independent?'Approved '+basket.legs.map(l=>l.side+' P'+l.number+' ₹'+l.amount).join(' + ')+'.':'Approved combined positions for P'+basket.target+'.'};
   } catch(error) {return reject(error.message);}
 }
-module.exports={historyPlan,validPlan,returnsFor,planPositions,expand};
+module.exports={independentPlan,historyPlan,validPlan,returnsFor,planPositions,expand};
