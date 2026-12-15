@@ -1,4 +1,5 @@
 const http = require('node:http');
+const {downloadLinks,serveDownload}=require('./downloads');
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
@@ -194,7 +195,7 @@ async function readDecisionState(pool, accountId, deviceId) {
   }
 }
 
-function createApi(pool, { decisionLog = createDecisionLog(), jevShadow = process.env.V32_JEV_SHADOW === '1' } = {}) {
+function createApi(pool, { downloadDir=join(__dirname,'dist','downloads'), decisionLog = createDecisionLog(), jevShadow = process.env.V32_JEV_SHADOW === '1' } = {}) {
   const shadow=jevShadow ? require('./intelligence/jev/shadow').createShadow() : null;
   const auth = createAuth(pool);
   const api=http.createServer(async (req, res) => {
@@ -219,11 +220,18 @@ function createApi(pool, { decisionLog = createDecisionLog(), jevShadow = proces
         }
       }
       const token = /^Bearer ([0-9a-f]{64})$/.exec(req.headers.authorization || '')?.[1];
+      if (req.method === 'GET' && url.pathname === '/gecko.png') {
+        return res.writeHead(200, {'Content-Type':'image/png'}).end(readFileSync(join(__dirname,'gecko.png')));
+      }
+      if (['GET','HEAD'].includes(req.method) && url.pathname.startsWith('/downloads/')) {
+        return await serveDownload(req,res,downloadDir,url.pathname);
+      }
       if (req.method === 'GET' && url.pathname === '/admin') {
+        const links=await downloadLinks(downloadDir);
         return res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
           'Content-Security-Policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
-        }).end(readFileSync(join(__dirname, 'admin.html')));
+        }).end(readFileSync(join(__dirname, 'admin.html'),'utf8').replace('<!-- downloads -->',links));
       }
       if (url.pathname.startsWith('/v1/auth/') || url.pathname.startsWith('/v1/admin/')) {
         return await auth.handle(req, url.pathname, token, send);
@@ -273,7 +281,7 @@ function createApi(pool, { decisionLog = createDecisionLog(), jevShadow = proces
         }
         return res.writeHead(200, {
           'Content-Type': 'text/csv; charset=utf-8', 'Cache-Control': 'no-store',
-          'Content-Disposition': 'attachment; filename="v32-rounds.csv"',
+          'Content-Disposition': 'attachment; filename="Gecko.v2-rounds.csv"',
         }).end(lines.join('\n') + '\n');
       }
       if (req.method === 'GET' && url.pathname === '/v1/session/history') {
@@ -309,7 +317,7 @@ function createApi(pool, { decisionLog = createDecisionLog(), jevShadow = proces
         const { settings } = preferencesFor(account.id, saved);
         for (const key of limitFields) if (limits.payload && Object.hasOwn(limits.payload, key)) settings[key] = limits.payload[key];
         if(limits.payload?.riskControls) settings.riskControls=limits.payload.riskControls;
-        return send(200, { settings, recoveryControls:true, riskControlsSupported:true, fixedStakeSupported:true, pairedLaySupported:true });
+        return send(200, { settings, recoveryControls:true, riskControlsSupported:true, fixedStakeSupported:true, pairedLaySupported:true, jevLiveSupported:process.env.V32_JEV_LIVE==='1' });
       }
       const sessionAction = new Map([
         ['/v1/session', 'current'], ['/v1/session/start', 'start'], ['/v1/session/start-positions','start'], ['/v1/session/end', 'end'],
@@ -512,7 +520,7 @@ function createApi(pool, { decisionLog = createDecisionLog(), jevShadow = proces
           const problem=await require('./diagnostics/combination').outstanding(pool,account.id,deviceId,body);
           if(problem) return finish(typeof problem==='string'?{shouldBet:false,reason:problem}:problem);
         }
-        const decision = decidePlay({ ...state, request: body, now: Date.now(), trace:report?.trace });
+        const decision = decidePlay({ ...state, jevLiveEnabled:process.env.V32_JEV_LIVE==='1', request: body, now: Date.now(), trace:report?.trace });
         if (body.execute === true && decision.lossAt === null && Number.isSafeInteger(state.settings.recoveryResetAt)) {
           // A delayed poll cannot clear a newer reset.
           await pool.query(`UPDATE monitor_preferences SET payload=payload-'recoveryResetAt'
@@ -816,7 +824,12 @@ function createApi(pool, { decisionLog = createDecisionLog(), jevShadow = proces
         if (url.pathname==='/v1/session/start-positions' && !batch.positions)
           return send(400,{error:'Missing position configuration.'});
         if (batch.positions!==undefined) {
-          const named=['history','independent'].includes(batch.positions) || require('./positions').layCount(batch.positions)>0;
+          if(batch.positions==='jev'){
+            if(process.env.V32_JEV_LIVE!=='1'||url.pathname!=='/v1/session/start-positions'||batch.confirmJev!==true)
+              return send(409,{error:'JEV live play requires server enablement and explicit confirmation.'});
+            limits.confirmJev=true;
+          }
+          const named=['jev','history','independent'].includes(batch.positions) || require('./positions').layCount(batch.positions)>0;
           if(batch.positionProtocol!==1 || (!named && !require('./positions').validPlan(batch.positions)))
             return send(400,{error:'Invalid Back/Lay session configuration.'});
           limits.positions=named?batch.positions:{back:batch.positions.back,lay:batch.positions.lay};

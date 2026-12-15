@@ -2,7 +2,7 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>V-32 User Management</title>
+<title>Gecko.v2 Build User Management</title>
 <style>
 :root {
   color-scheme: dark; --bg:#0e1319; --panel:#151c25; --line:#293442;
@@ -54,9 +54,15 @@ th:last-child,td:last-child { text-align:right }
   .layout { grid-template-columns:1fr }
   th,td { padding:10px 8px }
 }
+.downloads { padding:16px 20px 10px; border-top:1px solid var(--line) }
+.downloads a { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:11px 0; color:var(--text); font-size:14px; font-weight:600; text-decoration:none }
+.downloads a + a { border-top:1px solid var(--line) }
+.downloads small { display:block; color:var(--muted); font-size:12px; font-weight:400 }
+.downloads .action { color:var(--accent); font-size:13px; white-space:nowrap }
+.downloads a:hover .action { text-decoration:underline }
 </style>
 <header><div class="shell top">
-  <div class="brand"><span class="mark" aria-hidden="true">V32</span> V-32 Monitor</div>
+  <div class="brand"><img class="mark" src="/gecko.png" alt=""> Gecko.v2 Build</div>
   <button id="logout" hidden>Sign out</button>
 </div></header>
 <main class="shell">
@@ -68,9 +74,14 @@ th:last-child,td:last-child { text-align:right }
     <label>Password<input name="password" type="password" required autocomplete="current-password"></label>
     <button class="primary">Sign in</button>
   </form>
+  <section class="downloads" aria-labelledby="downloadTitle">
+    <h2 id="downloadTitle">Download Gecko.v2 Build</h2>
+    <p class="hint">Choose your device. No admin sign-in required.</p>
+    <!-- downloads -->
+  </section>
 </section>
 <section id="manage" hidden aria-labelledby="manageTitle">
-  <div class="intro"><h1 id="manageTitle">User management</h1><p class="hint">Manage who can sign in to V-32 Monitor.</p></div>
+  <div class="intro"><h1 id="manageTitle">User management</h1><p class="hint">Manage who can sign in to Gecko.v2 Build.</p></div>
   <div class="layout">
     <section class="panel" aria-labelledby="usersTitle">
       <div class="panel-head"><h2 id="usersTitle">Users</h2><span class="hint" id="userCount"></span></div>

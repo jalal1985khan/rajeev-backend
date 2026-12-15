@@ -13,7 +13,7 @@ const validPrice = value => Number.isFinite(value) && value > 1 && value < 1000;
 // A decision is a function of one account's persisted state and a single clock reading.
 // Request fields identify that state or report execution problems. They never supply prices,
 // preferences, spending limits or a replacement session.
-function evaluate({ settings, limits, session, rounds, observation, request, now, trace }) {
+function evaluate({ settings, limits, session, rounds, observation, request, now, trace, jevLiveEnabled }) {
   const strict = request.execute === true || request.sessionId !== undefined || request.observedAt !== undefined;
   const snapshot = observation?.snapshot;
   const observedAt = Number(observation?.observed_at);
@@ -75,7 +75,13 @@ function evaluate({ settings, limits, session, rounds, observation, request, now
       (lay != null && !game.PLAYERS.every(n => validPrice(lay[n])))) return skip('Missing or invalid market odds.');
 
   const independent=session.limits?.positions==='independent';
-  let decision=selectStrategy({settings,risk,rounds,balance,remaining,back,lay,trace,
+  const jev=session.limits?.positions==='jev';
+  if (jev) {
+    if (jevLiveEnabled!==true || session.limits.confirmJev!==true || request.execute!==true ||
+        request.sessionArmed!==true || request.positionProtocol!==1) return skip('JEV live play requires an enabled server and a confirmed, armed combination session.');
+    if(settings.autoClickNumber!=='auto'||settings.autoClickSmartStreak) return skip('JEV requires automatic targeting with Smart streak off.');
+  }
+  let decision=jev ? {shouldBet:true} : selectStrategy({settings,risk,rounds,balance,remaining,back,lay,trace,
     backOnly:independent || layCount(session.limits?.positions)>0});
   if (independent) {
     if (decision.stopReason) return decision;
@@ -83,7 +89,7 @@ function evaluate({ settings, limits, session, rounds, observation, request, now
       const selection=independentPlan(decision,{rounds,observation,settings,trace,now});
       decision={shouldBet:true,selection};
     } catch(error) {return skip(error.message);}
-  } else {
+  } else if (!jev) {
     if (!decision.shouldBet) return decision;
     trace?.(`Base selection · ${decision.mode} · ${decision.side} P${decision.number} ·  ${decision.reason}`);
     // Analytics can evaluate historical quotes. An order needs a current price on its own side.

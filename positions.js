@@ -159,23 +159,39 @@ function expand(decision,input) {
   if(!plan||!decision.shouldBet) return decision;
   const reject=reason=>({shouldBet:false,reason});
   if(request.execute && request.positionProtocol!==1) return reject('This session requires a combination-capable desktop.');
+  const jev=plan==='jev';
   const independent=plan==='independent';
-  if(!independent && plan!=='history' && decision.side!=='back') return reject('No Back prediction for this combination.');
+  if(!jev && !independent && plan!=='history' && decision.side!=='back') return reject('No Back prediction for this combination.');
   const paired=layCount(plan)>0;
   if(!paired && !independent && settings.autoClickSmartStreak) return reject('Combination mode requires a fixed round risk cap.');
   try {
     const snapshot=observation.snapshot;
     const fee=settings.historyCommissionPct??0;
-    const selection=paired?pairedPlan(decision.number,input,plan):
+    let basket;
+    if(jev) {
+      const stake=settings.autoClickAmountMode==='fixed'?settings.autoClickFixedAmount:100;
+      if(!Number.isFinite(settings.historyCommissionPct)) return reject('Select the exchange commission for JEV.');
+      if(stake<100 || settings.autoClickAmount<stake) return reject('JEV requires at least ₹100 per position.');
+      // Rank current quotes only. Shadow records never supply an instruction.
+      const ranked=require('./intelligence/jev/joint-ev').rank({
+        rounds:input.rounds,round:snapshot.round,at:decision.observedAt,odds:snapshot.odds,
+        cap:settings.autoClickAmount,fee,stake
+      });
+      input.trace?.('JEV · '+ranked.model.sample+' attributed results · '+ranked.candidates.length+' eligible plans · estimated net EV ₹'+ranked.best.ev.toFixed(2));
+      if(!ranked.basket) return reject('JEV found no positive estimated return within the round cap.');
+      basket=ranked.basket;
+    } else {
+      const selection=paired?pairedPlan(decision.number,input,plan):
       independent?decision.selection:
       plan==='history'?historyPlan(input.rounds,snapshot.odds,fee,input.trace):{plan,target:decision.number};
-    const basket=planPositions(selection.target,selection.plan,snapshot.odds,settings.autoClickAmount,fee,input);
+      basket=planPositions(selection.target,selection.plan,snapshot.odds,settings.autoClickAmount,fee,input);
+      if(selection.sample) basket.sample=selection.sample;
+    }
     if(input.trace) {
       for(const l of basket.legs) input.trace(`Planned · ${l.side} P${l.number} ₹${l.amount} @ ${l.price} · liability ₹${(l.amount*(l.side==='lay'?l.price-1:1)).toFixed(2)}`);
       input.trace(`Reserve ₹${basket.reserve} / ₹${settings.autoClickAmount} cap · worst loss with all filled ₹${basket.worstLoss} · fee ${fee}%`);
       input.trace('Projected net by winner · '+Object.entries(basket.net).map(([n,v])=>'P'+n+' ₹'+v).join(' · '));
     }
-    if(selection.sample) basket.sample=selection.sample;
     for(const balance of [snapshot.balance,Number(session.balance??session.start_balance)]) {
       if(!Number.isFinite(balance)) return reject('Missing balance for combined exposure.');
       const check=evaluateBankrollLimits({session,settings,limits,balance,stake:basket.reserve,now});
@@ -183,7 +199,7 @@ function expand(decision,input) {
     }
     return {shouldBet:true,mode:'positions',basket,round:decision.round,sessionId:decision.sessionId,
       observedAt:decision.observedAt,cutoff:decision.cutoff,expiresAt:decision.expiresAt,
-      reason:independent||paired?'Approved '+basket.legs.map(l=>l.side+' P'+l.number+' ₹'+l.amount).join(' + ')+'.':'Approved combined positions for P'+basket.target+'.'};
+      reason:jev||independent||paired?(jev?'JEV approved ':'Approved ')+basket.legs.map(l=>l.side+' P'+l.number+' ₹'+l.amount).join(' + ')+'.':'Approved combined positions for P'+basket.target+'.'};
   } catch(error) {return reject(error.message);}
 }
 module.exports={layCount,independentPlan,historyPlan,validPlan,returnsFor,planPositions,expand};

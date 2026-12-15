@@ -113,3 +113,9 @@ site block using your actual API hostname, integrating it with any existing
 proxy configuration. Point that hostname’s DNS record at the droplet and
 allow the proxy’s HTTP and HTTPS traffic. The Mac app uses the resulting
 HTTPS base URL.
+
+## Gecko.v2 Build downloads
+
+The /admin sign-in page lists public installers from backend/dist/downloads. The server only streams the filenames listed in downloads.js. Keep credentials and private builds outside this directory. The Android build is debug-signed, Windows installers are unsigned and Mac archives are ad-hoc signed.
+
+After all builds complete, run `node scripts/stage-downloads.js` from the monitor repository. Transfer the contents of backend/dist/downloads separately from Git to /opt/v32-monitor/backend/dist/downloads on the server. Upload under temporary filenames and rename after verification, or use rsync with its default temporary files. Verify with `shasum -a 256 -c SHA256SUMS.txt` in the destination. Restart the backend when deploying changed server code. Files appear on page refresh.

@@ -1,5 +1,5 @@
 [Unit]
-Description=V-32 Monitor API
+Description=Gecko.v2 Build API
 After=network-online.target
 Wants=network-online.target
 
