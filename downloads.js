@@ -39,7 +39,7 @@ async function downloadLinks(dir) {
       <span>${item.platform} · ${item.variant}<small>v${item.version} · ${mb} MB</small></span>
       <span class="action">Download ↓</span></a>`);
   }
-  return links.join('') || '<p class="hint">No builds are available yet.</p>';
+  return links.join('');
 }
 
 async function serveDownload(req,res,dir,pathname) {
