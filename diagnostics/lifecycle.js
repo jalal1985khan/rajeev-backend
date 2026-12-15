@@ -51,7 +51,10 @@ async function lifecycle(db,account,deviceId) {
       winner=result.row?.n??null;
     }
     const review=instruction.review;
-    return {round,sessionId,number,side,basket,observedAt,decidedAt,expiresAt,execution,
+    // A single claim stores the approved stake. Price bounds are not fill prices.
+    const stake=!basket && execution?.status==='verified' && Number.isFinite(instruction.amount)
+      ? {amount:instruction.amount} : {};
+    return {round,sessionId,number,side,basket,...stake,observedAt,decidedAt,expiresAt,execution,
       status:review?'reviewed':status,winner,review,visual:evidence?.status};
   });
 }
