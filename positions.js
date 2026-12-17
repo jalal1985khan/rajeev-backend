@@ -202,7 +202,7 @@ function expand(decision,input) {
     }
     return {shouldBet:true,mode:'positions',basket,round:decision.round,sessionId:decision.sessionId,
       observedAt:decision.observedAt,cutoff:decision.cutoff,expiresAt:decision.expiresAt,
-      reason:split||jev||independent||paired?(split?'Probability split approved ':jev?'JEV approved ':'Approved ')+basket.legs.map(l=>l.side+' P'+l.number+' ₹'+l.amount).join(' + ')+'.':'Approved combined positions for P'+basket.target+'.'};
+      reason:split||jev||independent||paired?(split?'Probability split approved (estimated net ₹'+basket.ev.toFixed(2)+') ':jev?'JEV approved ':'Approved ')+basket.legs.map(l=>l.side+' P'+l.number+' ₹'+l.amount).join(' + ')+'.':'Approved combined positions for P'+basket.target+'.'};
   } catch(error) {return reject(error.message);}
 }
 module.exports={layCount,independentPlan,historyPlan,validPlan,returnsFor,planPositions,expand};

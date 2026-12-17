@@ -57,10 +57,12 @@ function planSplit({rounds,settings,trace,observation,session},at){
     const worstLoss=Math.max(0,-Math.min(...Object.values(net)));
     trace?.('Top '+count+' · '+legs.map(l=>'P'+l.number+' ₹'+l.amount).join(' + ')+
       ' · estimated net ₹'+ev.toFixed(2)+' · worst loss ₹'+worstLoss);
-    // Skipping has zero return. Prefer fewer orders on an exact tie.
-    if(ev>(best?.ev??0)+1e-8) best={kind:'split',target:order[0],legs,fee,net,reserve:cap,worstLoss,ev,sample};
+    // Older sessions only approved positive returns. Keep fewer orders on a tie.
+    const floor=session.limits.acceptNegativeSplit===true ? -Infinity : 0;
+    if(ev>(best?.ev??floor)+1e-8) best={kind:'split',target:order[0],legs,fee,net,reserve:cap,worstLoss,ev,sample};
   }
   if(!best) throw Error('Probability split skipped. No eligible group has a positive estimated return after fees.');
+  trace?.('Selected top '+best.legs.length+' · estimated net ₹'+best.ev.toFixed(2)+(best.ev<0?' · negative return accepted for this session':''));
   return best;
 }
 module.exports={planSplit,splitSettingsError};

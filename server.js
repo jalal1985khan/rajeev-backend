@@ -328,7 +328,7 @@ function createApi(pool, { downloadDir=join(__dirname,'dist','downloads'), decis
         const { settings } = preferencesFor(account.id, saved);
         for (const key of limitFields) if (limits.payload && Object.hasOwn(limits.payload, key)) settings[key] = limits.payload[key];
         if(limits.payload?.riskControls) settings.riskControls=limits.payload.riskControls;
-        return send(200, { settings, recoveryControls:true, riskControlsSupported:true, fixedStakeSupported:true, pairedLaySupported:true, splitSupported:true, jevModelSettings:true, jevLiveSupported:process.env.V32_JEV_LIVE==='1' });
+        return send(200, { settings, recoveryControls:true, riskControlsSupported:true, fixedStakeSupported:true, pairedLaySupported:true, splitSupported:true, negativeSplitSupported:true, jevModelSettings:true, jevLiveSupported:process.env.V32_JEV_LIVE==='1' });
       }
       const sessionAction = new Map([
         ['/v1/session', 'current'], ['/v1/session/start', 'start'], ['/v1/session/start-positions','start'], ['/v1/session/end', 'end'],
@@ -848,6 +848,7 @@ function createApi(pool, { downloadDir=join(__dirname,'dist','downloads'), decis
             const problem=splitSettingsError(prefs);
             if(problem) return send(409,{error:problem});
             limits.confirmSplit=true;
+            if(batch.acceptNegativeSplit===true) limits.acceptNegativeSplit=true;
             limits.splitCap=prefs.autoClickAmount;
           }
           if(batch.positions==='jev'){
