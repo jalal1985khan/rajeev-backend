@@ -22,11 +22,15 @@ function allocate(ranked,p,cap){
     weight-=p[ranked[--count]];
     balance-=minimum;
   }
+  // Shares start at the ₹100 minimum; distribute the balance above the minima.
+  // A minimum stake can carry only a whole number of rupees, so any fractional
+  // remainder must come from the extra rupees instead.
   const fractions=[];
+  const base=balance-count*minimum;
   for(let i=0;i<count;i++){
-    const share=balance*p[ranked[i]]/weight;
-    amounts[i]=Math.floor(share);
-    fractions.push({i,remainder:share-amounts[i]});
+    const share=base*p[ranked[i]]/weight;
+    amounts[i]=minimum+Math.floor(share);
+    fractions.push({i,remainder:share-Math.floor(share)});
   }
   const extra=cap-amounts.reduce((a,b)=>a+b,0);
   fractions.sort((a,b)=>b.remainder-a.remainder||a.i-b.i);
