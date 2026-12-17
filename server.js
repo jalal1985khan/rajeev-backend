@@ -1,4 +1,5 @@
 const http = require('node:http');
+const {splitSettingsError}=require('./probability-split');
 const {downloadLinks,serveDownload}=require('./downloads');
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const { readFileSync } = require('node:fs');
@@ -195,6 +196,16 @@ async function readDecisionState(pool, accountId, deviceId) {
   }
 }
 
+function jevSettingsError(settings) {
+  if(process.env.V32_JEV_LIVE!=='1') return 'JEV is unavailable on this server.';
+  if(settings.autoClickNumber!=='auto'||settings.autoClickSmartStreak)
+    return 'With JEV requires History-based targeting and Smart 11-streak off.';
+  if(!Number.isFinite(settings.historyCommissionPct)) return 'Select the exchange fee or No fee for JEV.';
+  if(settings.autoClick && (!Number.isSafeInteger(settings.autoClickAmount)||settings.autoClickAmount<100||
+      (settings.autoClickAmountMode==='fixed'&&settings.autoClickFixedAmount<100)))
+    return 'JEV requires a whole-rupee round maximum and at least ₹100 per bet.';
+}
+
 function createApi(pool, { downloadDir=join(__dirname,'dist','downloads'), decisionLog = createDecisionLog(), jevShadow = process.env.V32_JEV_SHADOW === '1' } = {}) {
   const shadow=jevShadow ? require('./intelligence/jev/shadow').createShadow() : null;
   const auth = createAuth(pool);
@@ -317,7 +328,7 @@ function createApi(pool, { downloadDir=join(__dirname,'dist','downloads'), decis
         const { settings } = preferencesFor(account.id, saved);
         for (const key of limitFields) if (limits.payload && Object.hasOwn(limits.payload, key)) settings[key] = limits.payload[key];
         if(limits.payload?.riskControls) settings.riskControls=limits.payload.riskControls;
-        return send(200, { settings, recoveryControls:true, riskControlsSupported:true, fixedStakeSupported:true, pairedLaySupported:true, jevLiveSupported:process.env.V32_JEV_LIVE==='1' });
+        return send(200, { settings, recoveryControls:true, riskControlsSupported:true, fixedStakeSupported:true, pairedLaySupported:true, splitSupported:true, jevModelSettings:true, jevLiveSupported:process.env.V32_JEV_LIVE==='1' });
       }
       const sessionAction = new Map([
         ['/v1/session', 'current'], ['/v1/session/start', 'start'], ['/v1/session/start-positions','start'], ['/v1/session/end', 'end'],
@@ -823,13 +834,30 @@ function createApi(pool, { downloadDir=join(__dirname,'dist','downloads'), decis
         const limits = savedLimitFields(checked.settings);
         if (url.pathname==='/v1/session/start-positions' && !batch.positions)
           return send(400,{error:'Missing position configuration.'});
+        const {rows:[preferencesRow]}=await pool.query(readPreferencesSql,[account.id]);
+        const prefs=preferencesRow.payload;
+        const wantsJev=prefs.autoClick===true && prefs.autoClickModel==='jev';
+        const wantsSplit=prefs.autoClick===true && prefs.autoClickModel==='split';
+        if ((batch.positions==='jev')!==wantsJev || (batch.positions==='split')!==wantsSplit)
+          return send(409,{error:'Session model does not match Monitor settings. Reload and start again.'});
         if (batch.positions!==undefined) {
+          if(wantsSplit){
+            if(url.pathname!=='/v1/session/start-positions'||batch.confirmSplit!==true||
+              batch.splitProtocol!==1||batch.splitCap!==prefs.autoClickAmount)
+              return send(409,{error:'Confirm probability split and the current round maximum before starting.'});
+            const problem=splitSettingsError(prefs);
+            if(problem) return send(409,{error:problem});
+            limits.confirmSplit=true;
+            limits.splitCap=prefs.autoClickAmount;
+          }
           if(batch.positions==='jev'){
             if(process.env.V32_JEV_LIVE!=='1'||url.pathname!=='/v1/session/start-positions'||batch.confirmJev!==true)
               return send(409,{error:'JEV live play requires server enablement and explicit confirmation.'});
+            const problem=jevSettingsError(prefs);
+            if(problem) return send(409,{error:problem});
             limits.confirmJev=true;
           }
-          const named=['jev','history','independent'].includes(batch.positions) || require('./positions').layCount(batch.positions)>0;
+          const named=['split','jev','history','independent'].includes(batch.positions) || require('./positions').layCount(batch.positions)>0;
           if(batch.positionProtocol!==1 || (!named && !require('./positions').validPlan(batch.positions)))
             return send(400,{error:'Invalid Back/Lay session configuration.'});
           limits.positions=named?batch.positions:{back:batch.positions.back,lay:batch.positions.lay};
@@ -859,6 +887,14 @@ function createApi(pool, { downloadDir=join(__dirname,'dist','downloads'), decis
         const limits = savedLimitFields(checked.settings);
         if (preferences) {
           const settings = { ...checked.settings };
+          if(settings.autoClickModel==='split'){
+            const problem=splitSettingsError(settings);
+            if(problem) return send(400,{error:problem});
+          }
+          if(settings.autoClickModel==='jev'){
+            const problem=jevSettingsError(settings);
+            if(problem) return send(400,{error:problem});
+          }
           if (batch.resetRecovery === true) {
             if (!settings.autoClickPauseAfterLoss) return send(400,{error:'Enable pause after loss before resetting.'});
             settings.recoveryResetAt = Date.now();

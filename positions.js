@@ -159,16 +159,19 @@ function expand(decision,input) {
   if(!plan||!decision.shouldBet) return decision;
   const reject=reason=>({shouldBet:false,reason});
   if(request.execute && request.positionProtocol!==1) return reject('This session requires a combination-capable desktop.');
+  const split=plan==='split';
   const jev=plan==='jev';
   const independent=plan==='independent';
-  if(!jev && !independent && plan!=='history' && decision.side!=='back') return reject('No Back prediction for this combination.');
+  if(!split && !jev && !independent && plan!=='history' && decision.side!=='back') return reject('No Back prediction for this combination.');
   const paired=layCount(plan)>0;
   if(!paired && !independent && settings.autoClickSmartStreak) return reject('Combination mode requires a fixed round risk cap.');
   try {
     const snapshot=observation.snapshot;
     const fee=settings.historyCommissionPct??0;
     let basket;
-    if(jev) {
+    if(split) {
+      basket=require('./probability-split').planSplit(input,decision.observedAt);
+    } else if(jev) {
       const stake=settings.autoClickAmountMode==='fixed'?settings.autoClickFixedAmount:100;
       if(!Number.isFinite(settings.historyCommissionPct)) return reject('Select the exchange commission for JEV.');
       if(stake<100 || settings.autoClickAmount<stake) return reject('JEV requires at least ₹100 per position.');
@@ -199,7 +202,7 @@ function expand(decision,input) {
     }
     return {shouldBet:true,mode:'positions',basket,round:decision.round,sessionId:decision.sessionId,
       observedAt:decision.observedAt,cutoff:decision.cutoff,expiresAt:decision.expiresAt,
-      reason:jev||independent||paired?(jev?'JEV approved ':'Approved ')+basket.legs.map(l=>l.side+' P'+l.number+' ₹'+l.amount).join(' + ')+'.':'Approved combined positions for P'+basket.target+'.'};
+      reason:split||jev||independent||paired?(split?'Probability split approved ':jev?'JEV approved ':'Approved ')+basket.legs.map(l=>l.side+' P'+l.number+' ₹'+l.amount).join(' + ')+'.':'Approved combined positions for P'+basket.target+'.'};
   } catch(error) {return reject(error.message);}
 }
 module.exports={layCount,independentPlan,historyPlan,validPlan,returnsFor,planPositions,expand};

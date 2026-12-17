@@ -6,7 +6,7 @@ Replay and shadow reports are paper-only. Live sessions share the ranking calcul
 
 V32_JEV_LIVE defaults off and is separate from V32_JEV_SHADOW. Only the value 1 exposes the live option. Restart the backend after changing its environment. Disabling blocks future approvals but cannot cancel existing orders. The synthetic benchmark showed losses.
 
-Updated clients require Auto-click, History-based targeting, Smart 11-streak off and an explicit exchange fee. Start a new JEV session and confirm real bets. The start-positions endpoint requires positions set to jev, confirmJev true and positionProtocol 1. Android arming remains separate.
+Updated clients require Auto-click, History-based targeting, Smart 11-streak off and an explicit exchange fee. In Monitor settings select With JEV and save. The account preference autoClickModel defaults to standard (Without JEV). Selecting jev applies to new Auto-click sessions only. Confirm real bets separately at session start. The start-positions endpoint requires positions set to jev, confirmJev true and positionProtocol 1. Android arming remains separate.
 
 Each decision ranks complete Back/Lay quotes against skipping and chooses only a positive estimated joint return. With no attributed results the model uses its prior alone. Auto mode uses ₹100 per leg, fixed mode uses the configured whole-rupee stake of at least ₹100. Up to four legs share one cap including Lay liability. Normal session gates, quote expiry, round claims and receipt review still apply. A partial fill can lose money.
 
